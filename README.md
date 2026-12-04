@@ -13,6 +13,8 @@ on the same wire format in both languages.
 <p align="center">
 <a href="https://pypi.org/project/generateapikey/"><img src="https://img.shields.io/pypi/v/generateapikey?label=PyPI" alt="PyPI"></a>
 <a href="https://www.npmjs.com/package/@nuhmanpk/generateapikey"><img src="https://img.shields.io/npm/v/@nuhmanpk/generateapikey?label=npm" alt="npm"></a>
+<a href="https://pepy.tech/project/generateapikey"><img src="https://static.pepy.tech/badge/generateapikey" alt="PyPI downloads"></a>
+<a href="https://www.npmjs.com/package/@nuhmanpk/generateapikey"><img src="https://img.shields.io/npm/dt/@nuhmanpk/generateapikey?label=npm%20downloads" alt="npm downloads"></a>
 <img src="https://img.shields.io/badge/dependencies-0-brightgreen" alt="zero dependencies">
 <a href="#post-quantum-jwts-new-in-070"><img src="https://img.shields.io/badge/post--quantum-ML--DSA%20%28FIPS%20204%29-6f42c1" alt="post-quantum: ML-DSA (FIPS 204)"></a>
 <a href="https://github.com/nuhmanpk/generate-api-key/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"></a>
@@ -185,7 +187,7 @@ js/            npm package: src/ (core + integrations/), test/, bench/
 spec/          SPEC.md and vectors.json (shared by both test suites)
 docs/          full API references: python.md, js.md
 assets/        images for the READMEs
-.github/       py-release.yml: publishes a new python/ version to PyPI on push to main (tests run locally)
+.github/       py-release.yml: publishes to PyPI when python/pyproject.toml changes on main with a new version (tests run locally)
 ```
 
 ## Development

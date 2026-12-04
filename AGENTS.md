@@ -54,8 +54,8 @@ The interop pair needs `npm run build` first (`interop.mjs` imports `js/dist`) a
 
 ## Releases
 
-- **PyPI:** `.github/workflows/py-release.yml` builds and uploads on every push to `main` that
-  touches `python/`. It skips the upload if that version is already on PyPI, so a version bump
-  is what makes a release.
+- **PyPI:** `.github/workflows/py-release.yml` runs only when a push to `main` changes
+  `python/pyproject.toml`. It skips the upload if that version is already on PyPI, so a version
+  bump is what makes a release.
 - **npm:** published by the maintainer from a local machine (`cd js && npm run build && npm publish`).
   There is no npm provenance attestation.
