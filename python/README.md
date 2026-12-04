@@ -14,13 +14,29 @@ Zero dependencies, fully typed, one function call.
 
 [![PyPI](https://img.shields.io/pypi/v/generateapikey?logo=pypi&logoColor=white&label=pypi)](https://pypi.org/project/generateapikey/) [![Python](https://img.shields.io/pypi/pyversions/generateapikey?logo=python&logoColor=white)](https://pypi.org/project/generateapikey/) [![Downloads](https://static.pepy.tech/personalized-badge/generateapikey?period=total&units=abbreviation&left_color=grey&right_color=orange&left_text=downloads)](https://pepy.tech/project/generateapikey) [![Downloads/month](https://img.shields.io/pypi/dm/generateapikey?label=downloads%2Fmonth)](https://pypi.org/project/generateapikey/) [![License](https://img.shields.io/github/license/nuhmanpk/generate-api-key?color=yellow)](https://github.com/nuhmanpk/generate-api-key/blob/main/python/LICENSE)
 
-[![Tests](https://github.com/nuhmanpk/generate-api-key/actions/workflows/python.yml/badge.svg)](https://github.com/nuhmanpk/generate-api-key/actions/workflows/python.yml) [![Interop](https://github.com/nuhmanpk/generate-api-key/actions/workflows/interop.yml/badge.svg)](https://github.com/nuhmanpk/generate-api-key/actions/workflows/interop.yml) ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen) ![Typed](https://img.shields.io/badge/typing-typed-blue) ![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows-lightgrey)
+![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen) [![Post-quantum](https://img.shields.io/badge/post--quantum-ML--DSA%20%28FIPS%20204%29-6f42c1)](https://github.com/nuhmanpk/generate-api-key#post-quantum-jwts-new-in-070) ![Typed](https://img.shields.io/badge/typing-typed-blue) ![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows-lightgrey)
 
 [![Stars](https://img.shields.io/github/stars/nuhmanpk/generate-api-key?logo=github)](https://github.com/nuhmanpk/generate-api-key/stargazers) [![Forks](https://img.shields.io/github/forks/nuhmanpk/generate-api-key?logo=github)](https://github.com/nuhmanpk/generate-api-key/network/members) [![Issues](https://img.shields.io/github/issues/nuhmanpk/generate-api-key?logo=github)](https://github.com/nuhmanpk/generate-api-key/issues) [![Last commit](https://img.shields.io/github/last-commit/nuhmanpk/generate-api-key)](https://github.com/nuhmanpk/generate-api-key/commits/main) ![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)
 
 [![Sponsor](https://img.shields.io/badge/sponsor-nuhmanpk-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/nuhmanpk) [![Buy me a coffee](https://img.shields.io/badge/buy%20me%20a%20coffee-nuhmanpk-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/nuhmanpk)
 
 </div>
+
+> **🛡️ New in 0.7.0: post-quantum JWTs.** `encode_jwt` now signs with **ML-DSA-44/65/87** (NIST FIPS 204, RFC 9964),
+> the quantum-safe replacement for RSA, ECDSA and Ed25519 JWT signatures. RSA, ECDSA and Ed25519 signatures can all be broken by a large enough quantum computer, and in
+> December 2026 eight large tech and AI companies [backed US guidance to move to NIST's
+> post-quantum algorithms "as soon as possible"](https://www.cbc.ca/news/world/us-ai-tech-cryptography-joint-warning-9.7446062), and the NSA told National Security Systems to speed up the move. RSA-2048 has **not** been publicly broken;
+> this release gives you the replacement before you need it.
+> HS256/384/512, key hashing, TOTP and encryption at rest are symmetric and already safe.
+
+```python
+token = encode_jwt({"sub": "42"}, ML_DSA_PRIVATE_PEM, algorithm="ML-DSA-65")  # needs cryptography>=48
+claims = decode_jwt(token, ML_DSA_PUBLIC_PEM, algorithms=("ML-DSA-65",))
+```
+
+By the numbers (Apple M3, single thread, Python 3.11 + cryptography 51): `ML-DSA-65` signs 3,844 tokens/s
+and verifies 12,589/s, against 2,205 and 49,568 for `RS256`. Tokens are 4,538 characters (462 for `RS256`).
+Parsed PEM keys are now cached, so `RS256` signing went from 38 to 2,355 tokens/s against 0.6.0. 504 tests pass.
 
 ---
 
@@ -102,7 +118,7 @@ generateapikey bundles what usually takes several packages. ✅ = built in, ❌ 
 | Email / SMS one-time codes | **✅** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Signed expiring tokens (magic links) | **✅** | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ |
 | Standard JWT (HS256/384/512) | **✅** | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
-| Asymmetric JWT (RS/PS/ES/EdDSA) + JWKS | **✅ (`crypto` extra)** | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
+| Asymmetric JWT (RS/PS/ES/EdDSA, post-quantum ML-DSA) + JWKS | **✅ (`crypto` extra)** | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
 | Key scopes (`read:*` wildcards) | **✅** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Built-in key store (revoke, rotate, last-used) | **✅** | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | Leak-detection regex (gitleaks / secret scanning) | **✅** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -117,50 +133,80 @@ Where it isn't the right tool: JWE (encrypted JWTs), JWKS fetching/caching and O
 
 ### Speed
 
-Measured with [`benchmarks/compare.py`](https://github.com/nuhmanpk/generate-api-key/blob/main/python/benchmarks/compare.py) (CPython 3.11, macOS, best of 5, 20,000 calls each). Your numbers will differ; the ranking is what matters. Lower is better.
+Measured with [`benchmarks/compare.py`](https://github.com/nuhmanpk/generate-api-key/blob/main/python/benchmarks/compare.py) and an extended version of it covering JWT libraries (CPython 3.11, cryptography 51, Apple M3, single thread, best of 5–7). Your numbers will differ; the ranking is what matters. Lower µs is better.
 
 **Generate a key**
 
 | Library / call | µs per op | ops/s | vs fastest |
 |---|--:|--:|--:|
-| `secrets.token_urlsafe(32)` | 2.45 | 408,327 | 1.0× |
-| **generateapikey `generate_api_key()`** | **2.81** | **356,445** | **1.1×** |
-| **generateapikey `generate_api_key(prefix, checksum)`** | **4.22** | **237,152** | **1.7×** |
-| `nanoid.generate()` | 4.56 | 219,369 | 1.9× |
-| `shortuuid.uuid()` | 5.57 | 179,691 | 2.3× |
-| `secrets.choice` loop (32 chars) | 42.81 | 23,358 | 17.5× |
+| `secrets.token_urlsafe(32)` | 0.96 | 1,044,600 | 1.0× |
+| **generateapikey `generate_api_key()`** | **1.59** | **627,230** | **1.7×** |
+| **generateapikey `generate_api_key(prefix, checksum)`** | **2.40** | **416,187** | **2.5×** |
+| `nanoid.generate()` | 2.61 | 383,094 | 2.7× |
+| `shortuuid.uuid()` | 3.19 | 313,729 | 3.3× |
+| `secrets.choice` loop (32 chars) | 24.72 | 40,460 | 25.8× |
 
 **Verify a stored key**
 
 | Library / call | µs per op | ops/s | vs fastest |
 |---|--:|--:|--:|
-| **generateapikey `verify_api_key`** | **5.32** | **188,040** | **1.0×** |
+| **generateapikey `verify_api_key`** | **1.56** | **639,670** | **1.0×** |
 
 **TOTP**
 
 | Library / call | µs per op | ops/s | vs fastest |
 |---|--:|--:|--:|
-| pyotp `provisioning_uri` | 6.03 | 165,794 | 1.0× |
-| **generateapikey `totp_uri`** | **8.71** | **114,837** | **1.4×** |
-| pyotp `TOTP.verify` | 22.37 | 44,712 | 3.7× |
-| **generateapikey `verify_totp`** | **22.64** | **44,171** | **3.8×** |
+| **generateapikey `totp_uri`** | **2.53** | **395,428** | **1.0×** |
+| pyotp `provisioning_uri` | 3.51 | 284,750 | 1.4× |
+| **generateapikey `verify_totp`** | **6.04** | **165,624** | **2.4×** |
+| pyotp `TOTP.verify` | 9.57 | 104,515 | 3.8× |
 
 **Signed, expiring tokens**
 
 | Library / call | µs per op | ops/s | vs fastest |
 |---|--:|--:|--:|
-| **generateapikey `verify_signed_token`** | **9.68** | **103,331** | **1.0×** |
-| **generateapikey `generate_signed_token`** | **10.91** | **91,656** | **1.1×** |
-| itsdangerous `loads` | 12.76 | 78,359 | 1.3× |
-| itsdangerous `dumps` | 14.34 | 69,740 | 1.5× |
-| PyJWT `encode` (HS256) | 20.82 | 48,040 | 2.2× |
-| PyJWT `decode` (HS256) | 32.31 | 30,946 | 3.3× |
+| **generateapikey `verify_signed_token`** | **3.86** | **258,943** | **1.0×** |
+| **generateapikey `generate_signed_token`** | **4.37** | **228,593** | **1.1×** |
+| itsdangerous `loads` | 7.32 | 136,679 | 1.9× |
+| itsdangerous `dumps` | 8.43 | 118,681 | 2.2× |
+| PyJWT `encode` (HS256) | 11.65 | 85,865 | 3.0× |
+| PyJWT `decode` (HS256) | 18.36 | 54,453 | 4.8× |
+
+**Standard JWT (HS256)** (extended benchmark: same claims, each library's own encode/decode with expiry check)
+
+| Library / call | µs per op | ops/s | vs fastest |
+|---|--:|--:|--:|
+| **generateapikey `encode_jwt`** | **3.20** | **312,269** | **1.0×** |
+| joserfc `encode` | 7.98 | 125,383 | 2.5× |
+| python-jose `encode` | 8.55 | 117,009 | 2.7× |
+| authlib `encode` | 11.39 | 87,802 | 3.6× |
+| PyJWT `encode` | 11.77 | 84,929 | 3.7× |
+| **generateapikey `decode_jwt`** | **5.33** | **187,629** | **1.0×** |
+| joserfc `decode` + validate | 11.74 | 85,211 | 2.2× |
+| authlib `decode` + validate | 13.25 | 75,490 | 2.5× |
+| python-jose `decode` | 17.40 | 57,479 | 3.3× |
+| PyJWT `decode` | 19.43 | 51,466 | 3.6× |
+
+**Public-key JWTs** (generateapikey from a PEM string, thanks to its key cache; competitors with pre-parsed key objects)
+
+| Operation | generateapikey | PyJWT | joserfc |
+|---|--:|--:|--:|
+| RS256 sign | 2,394/s | 2,375/s | 2,355/s |
+| RS256 verify | **50,994/s** | 28,519/s | 40,093/s |
+| ES256 sign | **51,063/s** | 45,170/s | 38,318/s |
+| ES256 verify | **21,136/s** | 17,751/s | 18,785/s |
+| EdDSA sign | **38,419/s** | 35,557/s | 30,858/s |
+| EdDSA verify | **14,117/s** | 12,132/s | 12,418/s |
+| ML-DSA-65 sign / verify | **3,782/s / 12,822/s** | not supported | not supported |
+
+PyJWT given a PEM string re-parses it every call: RS256 signing then drops to 38/s.
 
 Reading the numbers:
 
-- `secrets.token_urlsafe` is still a bit faster (1.1–1.7× across runs) because it only base64-encodes random bytes. It can't do custom alphabets, prefixes or checksums, and it isn't unbiased over an alphabet like base62. Against the equivalent per-character `secrets.choice` loop, generateapikey is roughly 15–25× faster, and it beats nanoid and shortuuid.
-- TOTP verification matches pyotp (generateapikey also rejects malformed input and checks the adjacent window without early exit).
-- Signed tokens are faster than itsdangerous and PyJWT here, and `verify_signed_token` also enforces purpose binding.
+- `secrets.token_urlsafe` is faster because it only base64-encodes random bytes. It can't do custom alphabets, prefixes or checksums, and it isn't unbiased over an alphabet like base62. Against the equivalent per-character `secrets.choice` loop, generateapikey is about 15× faster, and it beats nanoid and shortuuid.
+- TOTP: `verify_totp` is about 1.5× faster than pyotp at the same ±1 window, even though it checks every step in the window without stopping early (pyotp stops at the first match, so its timing depends on the code).
+- JWT: HS256 is 2.2–3.7× faster than PyJWT, joserfc, authlib and python-jose. RS256 signing ties with everyone, because the RSA operation itself is the cost.
+- Version 0.7.0 is 1.2–2.2× faster than 0.6.0 on these paths (see the [CHANGELOG](https://github.com/nuhmanpk/generate-api-key/blob/main/python/CHANGELOG.md)).
 
 Reproduce: `pip install pyotp itsdangerous pyjwt shortuuid nanoid && python benchmarks/compare.py --markdown`.
 
@@ -630,7 +676,7 @@ verify_signed_token(token, SECRET, purpose="login", context=request.session.sess
 
 ### Standard JWTs
 
-For interoperability with other services, `encode_jwt` / `decode_jwt` read and write standard JWTs (RFC 7519): HS256/384/512 with a shared secret, and RS/PS/ES 256-384-512 or EdDSA with PEM keys, plus JWKS verification (`pip install "generateapikey[crypto]"`). Tokens interoperate with PyJWT in both directions. The accepted algorithms are pinned by you, never taken from the token header, `alg: none` is always rejected, and HS* and RS*/ES* can't be mixed in one `decode_jwt` call (that blocks algorithm-confusion attacks).
+For interoperability with other services, `encode_jwt` / `decode_jwt` read and write standard JWTs (RFC 7519): HS256/384/512 with a shared secret, and RS/PS/ES 256-384-512, EdDSA or post-quantum ML-DSA-44/65/87 (FIPS 204, RFC 9964; `cryptography>=48`) with PEM keys, plus JWKS verification (`pip install "generateapikey[crypto]"`). Tokens interoperate with PyJWT in both directions. The accepted algorithms are pinned by you, never taken from the token header, `alg: none` is always rejected, and HS* and RS*/ES* can't be mixed in one `decode_jwt` call (that blocks algorithm-confusion attacks).
 
 ```python
 from generateapikey import encode_jwt, decode_jwt
@@ -642,11 +688,13 @@ claims = decode_jwt(token, SECRET, issuer="myapp", audience="api")  # dict, or N
 token = encode_jwt({"sub": "42"}, PRIVATE_PEM, algorithm="ES256")
 claims = decode_jwt(token, PUBLIC_PEM, algorithms=("ES256",))
 
-# RS/PS 256-384-512 and EdDSA work too. Verify against a JWKS (kid only selects among keys you trust):
+# RS/PS 256-384-512, EdDSA and ML-DSA-44/65/87 work too. Verify against a JWKS (kid only selects among keys you trust):
 from generateapikey import decode_jwt_jwks
 
 claims = decode_jwt_jwks(token, jwks, algorithms=("RS256",), audience="api")
 ```
+
+A token that carries an `aud` claim is rejected unless you pass `audience` (RFC 7519 §4.1.3), or `verify_aud=False` if you check it yourself. `typ="at+jwt"` requires that header `typ`. Tokens with a `crit` header, non-canonical base64url or a non-finite `exp`/`nbf`/`iat` are rejected; RSA keys under 2048 bits and public keys used as HS secrets raise `ValueError`.
 
 ### Steam Guard codes and Google Authenticator import
 
@@ -770,7 +818,7 @@ key = await generate_api_key_async(length=48, prefix="sk")
 | `generate_recovery_codes()` / `hash_recovery_code()` / `verify_recovery_code()` | Single-use backup codes. |
 | `generate_otp()` / `hash_otp()` / `verify_otp()` | Email/SMS one-time codes (salted PBKDF2). |
 | `generate_signed_token()` / `verify_signed_token()` | Magic links, email verification, password resets. |
-| `encode_jwt()` / `decode_jwt()` / `decode_jwt_jwks()` | Standard JWTs: HS*, plus RS/PS/ES and EdDSA with the `crypto` extra, and JWKS verification. Algorithms pinned by the caller. |
+| `encode_jwt()` / `decode_jwt()` / `decode_jwt_jwks()` | Standard JWTs: HS*, plus RS/PS/ES, EdDSA and ML-DSA with the `crypto` extra, and JWKS verification. Algorithms pinned by the caller. |
 | `has_scope()` / `has_all_scopes()` / `has_any_scope()` / `parse_scopes()` | Key scopes with `read:*` wildcards. |
 | `key_pattern()` / `find_keys()` | Regex and finder for leaked keys; `scanning.gitleaks_rule()` for gitleaks. |
 | `steam_code()` / `verify_steam_code()` / `google_migration_uri()` | Steam Guard codes; Google Authenticator import URI. |
@@ -828,7 +876,7 @@ Tip: run `generate-api-key --agent-rules >> AGENTS.md`, or add `Use generateapik
 
 ## Examples and benchmarks
 
-- [`examples/fastapi_app.py`](https://github.com/nuhmanpk/generate-api-key/blob/main/python/examples/fastapi_app.py): a complete app with API keys, TOTP 2FA (encrypted secrets, replay protection), recovery codes and session-bound magic links. CI runs it end to end.
+- [`examples/fastapi_app.py`](https://github.com/nuhmanpk/generate-api-key/blob/main/python/examples/fastapi_app.py): a complete app with API keys, TOTP 2FA (encrypted secrets, replay protection), recovery codes and session-bound magic links. The test suite runs it end to end.
 - [`examples/django_quickstart.md`](https://github.com/nuhmanpk/generate-api-key/blob/main/python/examples/django_quickstart.md): model, settings, views, DRF and key rotation.
 - [`benchmarks/compare.py`](https://github.com/nuhmanpk/generate-api-key/blob/main/python/benchmarks/compare.py): head-to-head against `secrets`, pyotp, itsdangerous, PyJWT, shortuuid and nanoid.
 - [`benchmarks/bench.py`](https://github.com/nuhmanpk/generate-api-key/blob/main/python/benchmarks/bench.py): `python benchmarks/bench.py`. Key generation runs roughly 15–25× faster than a `secrets.choice` loop.

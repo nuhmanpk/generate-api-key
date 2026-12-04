@@ -55,7 +55,7 @@ const expectOutcome = (got: { result?: unknown; error?: string }, want: Any, lab
 const camel = (o: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(Object.entries(o).map(([k, val]) => [k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()), val]));
 
-it("implements spec v1", () => {
+it("implements the spec version of vectors.json", () => {
   expect(v.spec_version).toBe(g.SPEC_VERSION);
 });
 
@@ -152,6 +152,9 @@ describe("code hashes (PBKDF2)", () => {
   });
   it("verify", async () => {
     for (const c of v.code_hashes.verify) expectOutcome(await outcome(() => g.verifyCode(c.code, c.hashed, c.pepper)), c, c);
+  });
+  it("codeNeedsRehash", () => {
+    for (const r of v.code_hashes.needs_rehash) expect(g.codeNeedsRehash(r.hashed, r.iterations), JSON.stringify(r)).toBe(r.result);
   });
 });
 
@@ -312,13 +315,16 @@ describe("JWT HS*", () => {
   it("decode", async () => {
     for (const d of v.jwt_hs.decode) {
       at(d.now);
-      expect(await g.decodeJwt(d.token, d.secret, camel(d.options)), JSON.stringify(d.options)).toEqual(d.result);
+      expect(await g.decodeJwt(d.token, d.secret, camel(d.options)), `${d.token} ${JSON.stringify(d.options)}`).toEqual(d.result);
     }
   });
-  it("decoding is strict where Python is lenient (non-normative)", async () => {
-    for (const l of v.jwt_hs.python_lenient_non_normative) {
-      at(v.now);
-      expect(await g.decodeJwt(l.token, v.jwt_hs.encode[0].secret)).toBeNull();
+  it("v3 programmer errors (crit headers, key-like secrets, bad options)", async () => {
+    for (const e of v.jwt_hs.errors.filter((x: Any) => "token" in x)) {
+      at(e.now);
+      const o = camel(e.options) as Any;
+      const got = await outcome(() => (e.fn === "encode_jwt" ? g.encodeJwt({ sub: "42" }, e.secret, o) : g.decodeJwt(e.token, e.secret, o)));
+      if ("error" in e) expect(got, JSON.stringify(e)).toHaveProperty("error");
+      else expect(got, JSON.stringify(e)).toHaveProperty("result");
     }
   });
   it("errors", async () => {
@@ -329,6 +335,31 @@ describe("JWT HS*", () => {
     await expect(g.decodeJwt(t, secret, { algorithms: ["none" as never] })).rejects.toThrow(RangeError);
     await expect(g.decodeJwt(t, secret, { algorithms: [] })).rejects.toThrow(RangeError);
     await expect(g.decodeJwt(t, secret, { algorithms: ["HS256", "RS256"] })).rejects.toThrow(RangeError);
+  });
+});
+
+const hasMlDsa = await globalThis.crypto.subtle.generateKey({ name: "ML-DSA-44" }, false, ["sign", "verify"]).then(
+  () => true,
+  () => false,
+);
+
+describe.skipIf(!hasMlDsa)("JWT ML-DSA (verify-only vectors, RFC 9964)", () => {
+  const j = v.jwt_mldsa;
+  it("no private key material is stored", () => {
+    expect(JSON.stringify(j)).not.toMatch(/PRIVATE KEY|"priv"/);
+  });
+  it("verify", async () => {
+    for (const c of j.verify) {
+      at(c.now);
+      const got = await outcome(() => g.decodeJwt(c.token, j.keys[c.key].public_spki, { algorithms: c.algorithms }));
+      expectOutcome(got, c, `${c.alg} key=${c.key} pinned=${c.algorithms}`);
+    }
+  });
+  it("JWKS", async () => {
+    for (const d of j.jwks_decode) {
+      at(d.now);
+      expect(await g.decodeJwtJwks(d.token, j.jwks, { algorithms: d.algorithms })).toEqual(d.result);
+    }
   });
 });
 
@@ -347,13 +378,15 @@ describe("JWT RS/PS/ES/EdDSA (verify-only vectors)", () => {
   it("JWKS", async () => {
     for (const d of j.jwks_decode) {
       at(d.now);
-      const got = await g.decodeJwtJwks(d.token, j.jwks, { algorithms: d.algorithms });
-      if ("error" in d) {
-        // Python raises when a no-kid token meets a JWK of another type; JS skips such keys (spec §10).
-        const claims = await g.decodeJwt(d.token, j.keys.ed25519.public_spki, { algorithms: d.algorithms });
-        const header = JSON.parse(atob(d.token.split(".")[0].replace(/-/g, "+").replace(/_/g, "/")));
-        expect(got).toEqual(header.kid === undefined ? claims : null);
-      } else expect(got).toEqual(d.result);
+      expectOutcome(await outcome(() => g.decodeJwtJwks(d.token, d.jwks ?? j.jwks, { algorithms: d.algorithms })), d, d.jwks ?? d.algorithms);
+    }
+  });
+  it("RSA keys under 2048 bits don't verify (v3)", async () => {
+    const s = j.small_rsa;
+    for (const c of s.cases) {
+      at(c.now);
+      const got = await outcome(() => (c.via === "decode_jwt" ? g.decodeJwt(s.token, s.public_spki, { algorithms: c.algorithms }) : g.decodeJwtJwks(s.token, { keys: [s.jwk] }, { algorithms: c.algorithms })));
+      expectOutcome(got, c, c);
     }
   });
 });

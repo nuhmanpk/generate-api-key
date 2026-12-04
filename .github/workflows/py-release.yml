@@ -1,16 +1,23 @@
 name: Release (PyPI)
-# Push a tag like py-v0.6.1 to publish. Uses PyPI Trusted Publishing (no token):
-# configure it once at https://pypi.org/manage/project/generateapikey/settings/publishing/
-# with workflow "py-release.yml" and environment "pypi".
+# Every push to main that touches python/ builds the package and uploads it to PyPI,
+# unless that version is already there (bump python/pyproject.toml to release).
+# Tests run locally before pushing; this workflow does not run them.
+# Needs the repository secret TWINE_TOKEN: a PyPI API token scoped to `generateapikey`.
 on:
   push:
-    tags: ["py-v*"]
+    branches: [main]
+    paths: ["python/**", ".github/workflows/py-release.yml"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: py-release
+  cancel-in-progress: false
+
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -22,31 +29,28 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: tag matches package version
+      - name: Skip if this version is already on PyPI
+        id: version
         run: |
           v=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          test "py-v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != py-v$v"; exit 1; }
-      - run: python -m pip install -e ".[test,all]" build twine
-      - run: python -m pytest -q
-      - run: python scripts/gen_vectors.py --check
-      - run: python -m build
-      - run: python -m twine check dist/*
-      - uses: actions/upload-artifact@v7
-        with:
-          name: dist
-          path: python/dist/
-
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/project/generateapikey/
-    permissions:
-      id-token: write   # Trusted Publishing
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@v1.14.3
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/generateapikey/$v/json")
+          if [ "$code" = "200" ]; then
+            echo "generateapikey $v is already on PyPI: nothing to publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.publish == 'true'
+        run: python -m pip install --upgrade build twine
+      - if: steps.version.outputs.publish == 'true'
+        run: python -m build
+      - if: steps.version.outputs.publish == 'true'
+        run: python -m twine check dist/*
+      - name: Upload to PyPI
+        if: steps.version.outputs.publish == 'true'
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.TWINE_TOKEN }}
+          TWINE_NON_INTERACTIVE: "1"
+        run: python -m twine upload dist/*

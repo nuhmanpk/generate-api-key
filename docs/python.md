@@ -1,6 +1,6 @@
 # generateapikey for Python: API reference
 
-Reference for the Python package [`generateapikey`](https://pypi.org/project/generateapikey/) **0.6.0**. It covers the high-level API (keys, hashing, scopes, rotation, framework auth, MFA, tokens, JWT) and the lower-level building blocks underneath it.
+Reference for the Python package [`generateapikey`](https://pypi.org/project/generateapikey/) **0.7.0**. It covers the high-level API (keys, hashing, scopes, rotation, framework auth, MFA, tokens, JWT) and the lower-level building blocks underneath it.
 
 - Python 3.9 or newer. The core has **no runtime dependencies**. QR codes, asymmetric JWT, encryption, Redis and the framework adapters are optional extras that are imported only when you use them.
 - Everything is synchronous unless the name says otherwise (`generate_api_key_async`, `APIKeyAuth.aauthenticate`, `AsyncRedisAttemptLimiter`).
@@ -40,7 +40,7 @@ pip install generateapikey
 | Extra | Installs | Needed for |
 |---|---|---|
 | `qr` | `qrcode`, `pypng` | `generateapikey.qr`, `generate-api-key totp --qr` |
-| `crypto` | `cryptography>=42` | `generateapikey.crypto.SecretBox`, RS/PS/ES/EdDSA JWTs, `decode_jwt_jwks` |
+| `crypto` | `cryptography>=42` | `generateapikey.crypto.SecretBox`, RS/PS/ES/EdDSA JWTs, `decode_jwt_jwks`; ML-DSA JWTs need `cryptography>=48` |
 | `redis` | `redis` | `generateapikey.limiters` |
 | `fastapi` | `fastapi>=0.100` | `generateapikey.integrations.fastapi` |
 | `starlette` | `starlette>=0.27` | `generateapikey.integrations.starlette` |
@@ -1084,7 +1084,7 @@ mfa.verify_hotp(secret, code, counter, *, look_ahead=0, digits=6, algorithm="sha
 - `secret` is a base32 `str` (case, spaces, dashes and `=` padding are ignored) or raw `bytes`. It must decode to at least 10 bytes (80 bits). The default of 20 bytes is the RFC recommendation.
 - `digits` must be 6–8 and `algorithm` must be `"sha1"`, `"sha256"` or `"sha512"`. Anything else raises `ValueError`.
 - `code` can be a `str`, which may contain spaces or dashes, or an `int`. Ints are zero-padded to `digits`, so `4411` matches `"004411"`. Malformed codes return `None`/`False` and never raise.
-- `window=1` accepts one step either side of now to allow for clock drift. Every candidate is checked, with no early exit.
+- `window=1` accepts one step either side of now to allow for clock drift. Every candidate is checked, with no early exit. `window` must be an `int` from 0 to `mfa.MAX_TOTP_WINDOW` (10), and `look_ahead` from 0 to `mfa.MAX_HOTP_LOOK_AHEAD` (100); anything else (negative, larger, `bool`, float) raises `ValueError`, even when the code is malformed. A large window makes a random code likely to pass.
 - **Replay protection:** store the step returned by `find_totp_step` and pass it back as `last_used_step`. Steps at or before it are refused, so the same code can't be used twice.
 - `verify_hotp` returns the **next counter to store** (always ≥ 1, so truthy) or `None`. It checks `counter … counter + look_ahead`.
 - **Rate-limit every check.** A 6-digit code has a million values. Call [`AttemptLimiter.hit`](#attemptlimiter) **before** verifying.
@@ -1149,10 +1149,11 @@ print(hotp_uri(secret, "alice@example.com", "MyApp", counter=5))
 
 ```text
 steam_code(secret, at=None) -> str                                     # 5 chars from 23456789BCDFGHJKMNPQRTVWXY
-verify_steam_code(secret, code, *, window=1, at=None) -> bool          # case-insensitive, no early exit
+verify_steam_code(secret, code, *, window=1, at=None, last_used_step=None) -> bool   # case-insensitive, no early exit
+mfa.find_steam_step(secret, code, *, window=1, at=None, last_used_step=None) -> int | None
 ```
 
-These generate Steam Guard style codes (HMAC-SHA1, 30-second steps).
+These generate Steam Guard style codes (HMAC-SHA1, 30-second steps). `window` is 0 to 10, as for TOTP. For replay protection, store the step `find_steam_step` returns and pass it back as `last_used_step`, exactly like `find_totp_step`.
 
 ```python
 from generateapikey import generate_totp_secret, steam_code, verify_steam_code
@@ -1317,10 +1318,11 @@ tokens.MIN_SECRET_LENGTH = 16
 ```
 
 - The format is `base64url(json payload).base64url(HMAC-SHA256)`, signed with `subkey(secret, "token")`. The payload is **readable, not encrypted**, so don't put secrets in it.
-- `secret` must be a `str` of at least 16 characters, or `ValueError` is raised (in both functions). Use `secrets.token_urlsafe(32)` and keep it out of the database.
+- `secret` must be a `str` of at least 16 characters, or `ValueError` is raised (in both functions). Use `secrets.token_urlsafe(32)` and keep it out of the database. Text that looks like a public key (starting, after whitespace, with `-----BEGIN`, `ssh-rsa`, `ssh-ed25519`, `ecdsa-sha2-` or `{"kty"`) is refused with `ValueError`: anyone can read a public key.
+- `data` must be JSON-serialisable without `NaN` or `Infinity` (`ValueError`).
 - `purpose` binds a token to one flow, so a reset token can't be used to log in. `expiry` is in minutes; `None` means the token never expires.
 - `context` binds the token to a value that isn't transmitted, such as a session ID or device cookie. The value is signed but not stored in the token, so a forwarded or leaked link only works where the same `context` is presented. Don't bind to IP addresses, because mobile IPs change.
-- `verify_signed_token` returns `data`, or `None` for a bad signature, purpose, expiry or format. Tokens over 8192 characters are rejected. With `with_meta=True` it returns `{"data", "jti", "exp"}`.
+- `verify_signed_token` returns `data`, or `None` for a bad signature, purpose, expiry or format. An `exp` that isn't a finite number (`NaN`, `Infinity`, `1e400`) counts as invalid. Tokens over 8192 characters are rejected. With `with_meta=True` it returns `{"data", "jti", "exp"}`.
 - Every token carries a random `jti`. **For single-use links, store used `jti` values** and reject repeats.
 
 ```python
@@ -1350,7 +1352,8 @@ Standard RFC 7519 JWTs that interoperate with PyJWT and other libraries in both 
 encode_jwt(claims: dict, secret: str | bytes, *, algorithm="HS256", expiry: float | None = 15,
            issuer=None, audience=None, headers: dict | None = None) -> str
 decode_jwt(token: str, secret: str | bytes, *, algorithms: tuple[str, ...] = ("HS256",),
-           issuer=None, audience=None, leeway: float = 0, require_exp: bool = True) -> dict | None
+           issuer=None, audience=None, leeway: float = 0, require_exp: bool = True,
+           verify_aud: bool = True, typ: str | None = None) -> dict | None
 decode_jwt_jwks(token: str, jwks: dict, *, algorithms: tuple[str, ...] = ("RS256",), **options) -> dict | None
 ```
 
@@ -1360,19 +1363,36 @@ decode_jwt_jwks(token: str, jwks: dict, *, algorithms: tuple[str, ...] = ("RS256
 | `RS256/384/512`, `PS256/384/512` | RSA private key PEM, at least 2048 bits | RSA public key PEM (or the private PEM) | `crypto` |
 | `ES256`, `ES384`, `ES512` | EC private key PEM on P-256 / P-384 / P-521 respectively | EC public key PEM on the matching curve | `crypto` |
 | `EdDSA` | Ed25519 private key PEM | Ed25519 public key PEM | `crypto` |
+| `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` | ML-DSA private key PEM of that parameter set | ML-DSA public key PEM of that set | `crypto` with `cryptography>=48` |
 
-**Key formats:** keys are PEM as `str` or `bytes`. Private keys must be unencrypted (PKCS#8 or traditional OpenSSL). For verification, any PEM public key (SubjectPublicKeyInfo, or PKCS#1 for RSA) works, and so does a private key PEM, from which the public half is derived. HS secrets must be `str`. A `bytes` HS secret raises `ValueError`, despite the `Union[str, bytes]` annotation. JWKs (`kty` `RSA`, `EC` with `P-256/384/521`, or `OKP` with `Ed25519`) are accepted by `decode_jwt_jwks`.
+**Post-quantum JWTs (ML-DSA).** `ML-DSA-44/65/87` are the NIST FIPS 204 lattice signatures, encoded for JOSE as in RFC 9964 (empty context, raw signature). Unlike RSA, ECDSA and Ed25519 they are not breakable by a quantum computer running Shor's algorithm. `ML-DSA-65` is the usual choice. They cost size: a signature is 2420 / 3309 / 4627 bytes (about 3.2 / 4.4 / 6.2 KB of base64url), so tokens are far larger than ES256's 64-byte signature; check header limits on proxies and cookies (4 KB). JWTs up to 16384 characters are accepted. HS256/384/512 are already quantum-safe at these key sizes (Grover's algorithm only halves the security level).
 
-**`encode_jwt`** adds `iat`, `exp` (from `expiry` in minutes, unless `expiry=None`), `iss` and `aud` to `claims` unless they're already set. `headers` adds header fields such as `kid`, but `alg` and `typ` can't be overridden. `alg: none` can be neither created nor accepted.
+```python
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import mldsa
+
+key = mldsa.MLDSA65PrivateKey.generate()
+priv = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+pub = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+token = encode_jwt({"sub": "42"}, priv, algorithm="ML-DSA-65", headers={"kid": "pq-1"})
+claims = decode_jwt(token, pub, algorithms=("ML-DSA-65",))
+```
+
+**Key formats:** keys are PEM as `str` or `bytes`. Private keys must be unencrypted (PKCS#8 or traditional OpenSSL). For verification, any PEM public key (SubjectPublicKeyInfo, or PKCS#1 for RSA) works, and so does a private key PEM, from which the public half is derived. HS secrets must be `str`. A `bytes` HS secret raises `ValueError`, despite the `Union[str, bytes]` annotation. JWKs (`kty` `RSA`, `EC` with `P-256/384/521`, `OKP` with `Ed25519`, or `AKP` with `alg` `ML-DSA-44/65/87` and `pub`) are accepted by `decode_jwt_jwks`.
+
+**`encode_jwt`** adds `iat`, `exp` (from `expiry` in minutes, unless `expiry=None`), `iss` and `aud` to `claims` unless they're already set. `headers` adds header fields such as `kid`, and a string `typ` (for example `headers={"typ": "at+jwt"}`, RFC 8725 §3.11) replaces the default `"JWT"`, but `alg` can't be overridden, and `crit` raises `ValueError` (no JWS extensions are implemented, so verifiers here reject it). `alg: none` can be neither created nor accepted. `NaN` or `Infinity` anywhere in the claims raises `ValueError`; they aren't JSON. An HS secret that looks like a public key (PEM, SSH or JWK text) raises `ValueError`.
 
 **`decode_jwt`** returns the claims, or `None` for an invalid, expired or not-yet-valid token. Security behaviour:
 
 - **The accepted algorithms are pinned by you**, never taken from the token header. `algorithms` must be a tuple of known names; a bare string raises `ValueError`.
 - HS* and asymmetric algorithms can't be mixed in one call. Mixing them is the classic algorithm-confusion attack, and it raises `ValueError`.
-- It checks the signature, `exp` and `nbf` (both with `leeway` seconds), and `iss` and `aud` when you pass them. `aud` may be a string or a list. `require_exp=True` rejects tokens without an `exp`.
-- A key that doesn't fit the algorithm (for example an RSA key with `ES256`) raises `ValueError`, because it's a configuration error. **Pin algorithms of a single key type per call.** With `algorithms=("RS256", "ES256")` and an RSA key, a token whose header says `ES256` raises `ValueError` instead of returning `None`.
+- It checks the signature first, then `exp` and `nbf` (both with `leeway` seconds), and `iss` when you pass it. `exp`, `nbf` and `iat` must be finite numbers when present (a future `iat` is fine). `require_exp=True` rejects tokens without an `exp`. `leeway` must be a finite number `>= 0`, or `ValueError` is raised.
+- **Audience:** with `audience`, the token's `aud` must equal it or be a list containing it. Without `audience`, a token that carries an `aud` is **rejected** (RFC 7519 §4.1.3), so a token issued for another service can't be replayed at yours. Pass `verify_aud=False` only if you check `aud` yourself; combining it with `audience` raises `ValueError`.
+- **`typ`:** `typ="at+jwt"` requires that header `typ` (RFC 8725 §3.11 explicit typing, for example RFC 9068 access tokens). The comparison ignores case and an `application/` prefix. Not checked by default.
+- Rejected outright: a header with `crit` (RFC 7515 §4.1.11), any segment that isn't canonical unpadded base64url (so each token has exactly one valid spelling), and `NaN`/`Infinity` literals.
+- With one pinned algorithm, a key that doesn't fit it (for example an RSA key with `ES256`) raises `ValueError`, because it's a configuration error. With several pinned algorithms the token's header picks one, so a key that can't do the header's algorithm just makes the token invalid (`None`). A key that can't be parsed, or an RSA key under 2048 bits, raises either way (RFC 7518 §3.3).
 
-**`decode_jwt_jwks`** verifies an asymmetric token against a JWKS document (`{"keys": [...]}`). If the token has a `kid`, only the key with that `kid` is tried. A token whose `kid` matches no key is rejected. Without a `kid`, every key is tried. The algorithm is still pinned by `algorithms`, and other `options` (`issuer`, `audience`, `leeway`, `require_exp`) are passed to `decode_jwt`. Fetching and caching the JWKS is up to you; it's just JSON from your identity provider's `/.well-known/jwks.json`. JWKs that can't be parsed are skipped. Because a key of the wrong type raises (see above), use tokens with a `kid` when the JWKS mixes RSA and EC keys.
+**`decode_jwt_jwks`** verifies an asymmetric token against a JWKS document (`{"keys": [...]}`). If the token has a `kid`, only the key with that `kid` is tried. A token whose `kid` matches no key is rejected. Without a `kid`, every key is tried. The algorithm is still pinned by `algorithms`, and other `options` (`issuer`, `audience`, `leeway`, `require_exp`, `verify_aud`, `typ`) are passed to `decode_jwt` and validated before any key is tried. Fetching and caching the JWKS is up to you; it's just JSON from your identity provider's `/.well-known/jwks.json`. Keys are skipped when they can't be parsed, when their type or curve doesn't fit the token's algorithm, when they are RSA keys under 2048 bits, or when their `use` isn't `"sig"`, their `alg` isn't the token's (`"Ed25519"` counts as `"EdDSA"`), or their `key_ops` lacks `"verify"` (RFC 7517 §4.2-4.4). Key problems never raise here.
 
 ```python
 from generateapikey import decode_jwt, encode_jwt
@@ -1430,6 +1450,30 @@ token = encode_jwt({"sub": "42"}, rsa_priv, algorithm="RS256", audience="api", h
 assert decode_jwt_jwks(token, jwks, algorithms=("RS256",), audience="api")["sub"] == "42"
 ```
 
+### Choosing a JWT algorithm
+
+Measured through `encode_jwt` / `decode_jwt` with PEM keys and the claims `{"sub": "42", "scope": "read"}`. Environment: Apple M3, single thread, Python 3.11.0, `cryptography` 51.0.0. Higher is better for sign/s and verify/s.
+
+| Algorithm | Token length (chars) | Sign/s | Verify/s |
+|---|---|---|---|
+| `RS256` (RSA-2048) | 462 | 2,205 | 49,568 |
+| `ES256` (P-256) | 206 | 50,345 | 20,984 |
+| `EdDSA` (Ed25519) | 206 | 38,213 | 14,258 |
+| `ML-DSA-44` | 3,353 | 5,932 | 18,216 |
+| `ML-DSA-65` | 4,538 | 3,844 | 12,589 |
+| `ML-DSA-87` | 6,296 | 3,167 | 8,109 |
+
+RSA-3072 on the same machine: 817 sign/s, 29,478 verify/s, 632-character token.
+
+- **One service signs and verifies its own tokens:** use `HS256`. It needs no extra and a 256-bit secret is already quantum-safe.
+- **New public-key setup that needs quantum safety:** use `ML-DSA-65` (FIPS 204 category 3). Here it signs faster than `RS256` (3,844 vs 2,205 per second) and verifies at about the speed of `EdDSA` (12,589 vs 14,258). The cost is size: its token is 4,538 characters against 206 for `ES256`.
+- **Token size matters and you accept the quantum risk:** use `ES256` or `EdDSA`. Their tokens are the smallest here.
+- **Interop with older systems that only know RSA:** use `RS256`. It stays supported, as do ECDSA and EdDSA.
+
+`decode_jwt` accepts JWTs up to 16,384 characters, so ML-DSA-87 tokens fit. Check proxy, header and cookie limits before you send multi-KB tokens.
+
+**Key cache.** Parsed PEM keys are cached (`functools.lru_cache`, 64 keys each for private and public keys), the same size as the JS port's cache. Before 0.7.0 every `encode_jwt` and `decode_jwt` call re-parsed the PEM, and loading an RSA-2048 PEM takes about 47 ms because `cryptography` re-checks the key. On the machine above, measured back to back against 0.6.0, `RS256` signing went from 38 to 2,355 per second (62×) and `RS256` verifying from 30,524 to 48,992. Reuse the same PEM value across calls to benefit.
+
 ---
 
 ## SecretBox: encryption at rest
@@ -1446,6 +1490,7 @@ SecretBox(key: str, old_keys: Sequence[str] = ())
 class DecryptionError(ValueError)
 ```
 
+- **Usage limit:** with random 96-bit nonces, NIST SP 800-38D §8.3 allows at most 2**32 encryptions per key, counted across every process that shares the key. Rotate (below) well before that, for example yearly or after a few hundred million encryptions.
 - The cipher is AES-256-GCM with a random 96-bit nonce per message. The format is `v1.<key-id>.<base64url(nonce ‖ ciphertext ‖ tag)>`, where `key-id` is derived from the key, so the right key is chosen on decrypt.
 - `aad` (associated data, for example the user ID) is authenticated but not stored. A ciphertext copied to another user's row fails to decrypt.
 - **Key rotation:** `SecretBox(new_key, old_keys=[old_key])` decrypts with any of the keys and always encrypts with the new one. Re-encrypt rows where `needs_rotation()` is true, then drop the old key.
@@ -1606,6 +1651,7 @@ hash_api_key(key, pepper=None) -> str
 verify_api_key(key, hashed, pepper=None) -> bool
 hash_code(code: str, pepper: str | None = None, iterations: int = KDF_ITERATIONS) -> str
 verify_code(code: str, hashed: str, pepper: str | None = None) -> bool
+code_needs_rehash(hashed: str, iterations: int = KDF_ITERATIONS) -> bool
 ```
 
 | Function | Notes |
@@ -1614,11 +1660,12 @@ verify_code(code: str, hashed: str, pepper: str | None = None) -> bool
 | `random_key` | A CSPRNG string with unbiased rejection sampling. Pass `chars` from `build_charset`. |
 | `derived_key` | HMAC-SHA256 counter-mode stream keyed by `subkey(secret, "derive")` over the length-prefixed `seed`, `include` and `salt`, then mapped with the same rejection sampling. Deterministic for an empty `salt`. A random salt gives a fresh key, which is what the legacy `generateApiKey` does. |
 | `add_dashes` | Inserts `sep` every `group` characters. Raises `ValueError` if `group < 1`. |
-| `subkey` | `HMAC-SHA256(secret, "generateapikey.v1." + label)`. Provides domain separation, so one server secret reused for hashing, tokens and derivation can't produce a value valid in another context. Labels used internally are `"derive"`, `"hash"`, `"code"` and `"token"`. |
+| `subkey` | `HMAC-SHA256(secret, "generateapikey.v1." + label)`. Provides domain separation, so one server secret reused for hashing, tokens and derivation can't produce a value valid in another context. Labels used internally are `"derive"`, `"hash"`, `"code"` and `"token"`. Results are cached (`functools.lru_cache`, 32 entries): only your server chooses the secrets, but a rotated-out secret stays in memory until evicted, so call `subkey.cache_clear()` after rotating. A non-`str` secret raises `TypeError`. |
 | `safe_equals` | Constant-time comparison of the UTF-8 bytes. Unlike `hmac.compare_digest` on `str`, it **never raises** on non-ASCII or non-`str` input (it returns `False`). Use it for every secret comparison. |
 | `compute_checksum` | CRC32 of the UTF-8 data as 6 base62 characters (alphabet `0-9A-Za-z`), most significant first. |
-| `hash_code` | `pbkdf2-sha256$<iterations>$<b64url salt>$<b64url hash>` with a 16-byte random salt. With a pepper, the code is first HMAC'd with `subkey(pepper, "code")`. Use it for short, low-entropy codes. `verify_code` accepts only iteration counts from 1,000 to 10,000,000, so a hash made with `iterations` below 1,000 will never verify. |
+| `hash_code` | `pbkdf2-sha256$<iterations>$<b64url salt>$<b64url hash>` with a 16-byte random salt. With a pepper, the code is first HMAC'd with `subkey(pepper, "code")`. Use it for short, low-entropy codes. `verify_code` accepts only iteration counts from 1,000 to 10,000,000, written as plain decimal digits (`[1-9][0-9]{3,7}`: no sign, spaces, `_` or leading zero), so a hash made with `iterations` below 1,000 will never verify. |
 | `verify_code` | Never raises on malformed input. Returns `False`. |
+| `code_needs_rehash` | `True` when the stored iteration count differs from `iterations` (higher or lower) or `hashed` is malformed. Never raises. Call it after a successful `verify_code`, while you still have the code, and store a fresh `hash_code` when it returns `True`. The default stays 100,000 (Cloudflare Workers can't verify more). |
 
 ```python
 from generateapikey.utils import (
@@ -1684,7 +1731,7 @@ This means you can issue keys in a Python service and authenticate them in a Nod
 
 ## Errors reference
 
-Verification functions **never raise on attacker-controlled input**. They return `False` or `None`: `verify_api_key`, `verify_checksum`, `verify_totp`, `find_totp_step`, `verify_hotp`, `verify_steam_code`, `verify_recovery_code`, `verify_otp`, `verify_code`, `verify_signed_token`, `decode_jwt` and `decode_jwt_jwks` (but see the JWT note on mixed key types). Exceptions signal programming or configuration errors.
+Verification functions **never raise on attacker-controlled input**. They return `False` or `None`: `verify_api_key`, `verify_checksum`, `verify_totp`, `find_totp_step`, `verify_hotp`, `verify_steam_code`, `verify_recovery_code`, `verify_otp`, `verify_code`, `verify_signed_token`, `decode_jwt` and `decode_jwt_jwks`. Exceptions signal programming or configuration errors, and option checks run before the input is looked at.
 
 | Raised by | Exception | When |
 |---|---|---|
@@ -1702,18 +1749,18 @@ Verification functions **never raise on attacker-controlled input**. They return
 | `KeyStore.rotate` | `KeyError` | no active key with that ID |
 | `key_pattern`, `find_keys`, `gitleaks_rule` | `ValueError` | empty `prefix`, bad `length`, bad `rule_id` |
 | `generate_totp_secret` | `ValueError` | `num_bytes < 10` |
-| `hotp`, `totp`, `totp_now`, `verify_totp`, `find_totp_step`, `verify_hotp`, `steam_code`, `verify_steam_code`, `totp_uri`, `hotp_uri`, `google_migration_uri` | `ValueError` / `TypeError` | secret not base32 or shorter than 10 bytes; secret not `str`/`bytes` (`TypeError`); `digits` not 6–8; unknown `algorithm`; `period < 1`; negative `counter`. Verifiers check the code's shape first, so a malformed code returns `False`/`None` before the secret is examined. |
+| `hotp`, `totp`, `totp_now`, `verify_totp`, `find_totp_step`, `verify_hotp`, `steam_code`, `verify_steam_code`, `totp_uri`, `hotp_uri`, `google_migration_uri` | `ValueError` / `TypeError` | secret not base32 or shorter than 10 bytes; secret not `str`/`bytes` (`TypeError`); `digits` not 6–8; unknown `algorithm`; `period < 1`; negative `counter`; `window` not an `int` in 0–10 or `look_ahead` not in 0–100. Verifiers check the code's shape first, so a malformed code returns `False`/`None` before the secret is examined. |
 | `totp_uri`, `hotp_uri` | `ValueError` | empty `account`; `:` in `account` or `issuer` |
 | `google_migration_uri` | `ValueError` / `KeyError` | empty list; `digits` not 6 or 8; unknown `algorithm` / missing `secret` or `name` |
 | `generate_recovery_codes` | `ValueError` | `count < 1` or `length < 8` |
 | `normalize_recovery_code`, `hash_recovery_code`, `hash_otp` | `ValueError` | code isn't an ASCII string |
 | `generate_otp` | `ValueError` | `digits` not 4–12; `expiry` not positive and finite |
 | `AttemptLimiter`, `RedisAttemptLimiter`, `AsyncRedisAttemptLimiter` | `ValueError` | non-positive `max_attempts`, `window` (or `max_keys`) |
-| `generate_signed_token`, `verify_signed_token` | `ValueError` | `secret` isn't a `str` of at least 16 characters; `expiry` not positive and finite |
+| `generate_signed_token`, `verify_signed_token` | `ValueError` | `secret` isn't a `str` of at least 16 characters, or looks like a PEM/SSH/JWK key; `expiry` not positive and finite; `NaN`/`Infinity` in `data` |
 | `generate_signed_token` | `TypeError` | `purpose` or `context` isn't a `str` |
-| `encode_jwt` | `ValueError` | unknown `algorithm`; HS secret shorter than 16 characters or not a `str`; bad `expiry`; RSA key under 2048 bits; key type or curve doesn't fit `algorithm` |
-| `decode_jwt` | `ValueError` | `algorithms` empty, a `str`, unknown, or mixing HS and asymmetric; bad HS secret; unusable PEM or key of the wrong type |
-| `decode_jwt_jwks` | `ValueError` | `algorithms[0]` isn't asymmetric |
+| `encode_jwt` | `ValueError` | unknown `algorithm`; HS secret shorter than 16 characters, not a `str`, or a PEM/SSH/JWK key; bad `expiry`; RSA key under 2048 bits; key type or curve doesn't fit `algorithm`; `crit` in `headers`; `NaN`/`Infinity` in the claims |
+| `decode_jwt` | `ValueError` | `algorithms` empty, a `str`, unknown, or mixing HS and asymmetric; bad HS secret (as for `encode_jwt`); `leeway` not a finite number `>= 0`; `audience` with `verify_aud=False`; empty or non-`str` `typ`; unusable PEM or RSA key under 2048 bits; with one pinned algorithm, a key of the wrong type |
+| `decode_jwt_jwks` | `ValueError` | `algorithms` empty, a `str`, or containing a non-asymmetric algorithm; bad `leeway`/`verify_aud`/`typ` options |
 | asymmetric JWT, `generateapikey.crypto` | `ImportError` | the `crypto` extra isn't installed |
 | `SecretBox(...)` | `ValueError` / `TypeError` | key isn't 32 bytes of URL-safe base64 / `old_keys` is a `str` |
 | `SecretBox.encrypt`, `decrypt` | `TypeError` | `plaintext` or `aad` isn't a `str` |

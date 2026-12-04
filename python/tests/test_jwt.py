@@ -203,3 +203,78 @@ def test_jwks_selects_key_by_kid(kind, alg):
     assert decode_jwt_jwks("garbage", jwks, algorithms=(alg,)) is None
     with pytest.raises(ValueError):
         decode_jwt_jwks(tok, jwks, algorithms=("HS256",))
+
+
+# ---- ML-DSA (FIPS 204, post-quantum; JOSE per RFC 9964) ----
+MLDSA = ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87")
+
+
+def _mldsa(alg: str):
+    """(private PEM, public PEM, public AKP JWK) for a fresh ML-DSA key."""
+    pytest.importorskip("cryptography.hazmat.primitives.asymmetric.mldsa")
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+
+    priv = getattr(mldsa, f"MLDSA{alg[-2:]}PrivateKey").generate()
+    pub = priv.public_key()
+    raw = base64.urlsafe_b64encode(pub.public_bytes_raw()).decode().rstrip("=")
+    return (
+        priv.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        ).decode(),
+        pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode(),
+        {"kty": "AKP", "alg": alg, "pub": raw},
+    )
+
+
+@pytest.mark.parametrize("alg", MLDSA)
+def test_mldsa_roundtrip(alg):
+    private, public, _ = _mldsa(alg)
+    tok = encode_jwt({"uid": 1}, private, algorithm=alg, headers={"kid": "pq"})
+    assert json.loads(base64.urlsafe_b64decode(tok.split(".")[0] + "==")) == {"kid": "pq", "alg": alg, "typ": "JWT"}
+    assert decode_jwt(tok, public, algorithms=(alg,))["uid"] == 1
+    assert decode_jwt(tok, private, algorithms=(alg,))["uid"] == 1  # private key verifies too
+    _, other_public, _ = _mldsa(alg)
+    assert decode_jwt(tok, other_public, algorithms=(alg,)) is None
+    h, b, s = tok.split(".")
+    raw = base64.urlsafe_b64decode(s + "==")
+    flipped = base64.urlsafe_b64encode(bytes([raw[0] ^ 1]) + raw[1:]).decode().rstrip("=")
+    assert decode_jwt(f"{h}.{b}.{flipped}", public, algorithms=(alg,)) is None
+    assert decode_jwt(f"{h}.{b}.{s[:-8]}", public, algorithms=(alg,)) is None  # truncated signature
+
+
+def test_mldsa_big_claims_fit():
+    """ML-DSA-87 tokens with a few KB of claims stay under the JWT length cap."""
+    private, public, _ = _mldsa("ML-DSA-87")
+    tok = encode_jwt({"blob": "x" * 3000}, private, algorithm="ML-DSA-87")
+    assert len(tok) > 8192
+    assert decode_jwt(tok, public, algorithms=("ML-DSA-87",))["blob"] == "x" * 3000
+
+
+def test_mldsa_wrong_key_type_rejected():
+    private44, public44, _ = _mldsa("ML-DSA-44")
+    rsa_private, rsa_public = _pems("rsa")
+    with pytest.raises(ValueError, match="ML-DSA-65"):
+        encode_jwt({}, private44, algorithm="ML-DSA-65")
+    with pytest.raises(ValueError, match="ML-DSA-44"):
+        encode_jwt({}, rsa_private, algorithm="ML-DSA-44")
+    tok = encode_jwt({}, private44, algorithm="ML-DSA-44")
+    with pytest.raises(ValueError):
+        decode_jwt(tok, rsa_public, algorithms=("ML-DSA-44",))
+    # A token's header can't switch the parameter set: the alg is pinned.
+    assert decode_jwt(tok, public44, algorithms=("ML-DSA-65",)) is None
+    with pytest.raises(ValueError, match="mix"):
+        decode_jwt(tok, public44, algorithms=("ML-DSA-44", "HS256"))
+
+
+def test_mldsa_jwks():
+    from generateapikey import decode_jwt_jwks
+
+    private, _, jwk = _mldsa("ML-DSA-65")
+    _, _, other = _mldsa("ML-DSA-65")
+    _, _, jwk44 = _mldsa("ML-DSA-44")
+    jwks = {"keys": [{**other, "kid": "old"}, {**jwk, "kid": "new"}, {**jwk44, "kid": "small"}]}
+    tok = encode_jwt({"uid": 1}, private, algorithm="ML-DSA-65", headers={"kid": "new"})
+    assert decode_jwt_jwks(tok, jwks, algorithms=("ML-DSA-65",))["uid"] == 1
+    stale = encode_jwt({"uid": 1}, private, algorithm="ML-DSA-65", headers={"kid": "old"})
+    assert decode_jwt_jwks(stale, jwks, algorithms=("ML-DSA-65",)) is None

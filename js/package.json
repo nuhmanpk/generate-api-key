@@ -1,6 +1,6 @@
 {
   "name": "@nuhmanpk/generateapikey",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Secure API keys and MFA with zero dependencies, on Web Crypto: keys, checksums, hashing, scopes, rotation, TOTP/HOTP, recovery codes, OTPs, signed tokens, JWT (HS/RS/PS/ES/EdDSA), AES-GCM secrets, QR codes, and API key auth for Hono, Express, Fastify, Koa, Next.js and any fetch handler. Wire-compatible with the Python package.",
   "keywords": [
     "api key",
@@ -173,5 +173,10 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "overrides": {
+    "undici": "^7.30.3",
+    "ws": "^8.23.1",
+    "sharp": "^0.35.6"
   }
 }

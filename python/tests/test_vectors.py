@@ -42,7 +42,7 @@ def outcome(fn: Any) -> dict[str, Any]:
 
 
 def test_spec_version() -> None:
-    assert V["spec_version"] == 1
+    assert V["spec_version"] == 3
 
 
 def test_charsets() -> None:
@@ -109,6 +109,8 @@ def test_code_hashes() -> None:
     for v in V["code_hashes"]["verify"]:
         expected = {k: v[k] for k in ("result", "error") if k in v}
         assert outcome(lambda v=v: utils.verify_code(v["code"], v["hashed"], v["pepper"])) == expected
+    for r in V["code_hashes"]["needs_rehash"]:
+        assert utils.code_needs_rehash(r["hashed"], r["iterations"]) is r["result"], r
 
 
 def test_recovery_codes() -> None:
@@ -194,6 +196,9 @@ def test_signed_tokens() -> None:
     for v in st["verify"]:
         with at(v["now"]):
             assert tokens.verify_signed_token(v["token"], v["secret"], **v["options"]) == v["result"]
+    for e in st["errors"]:
+        got = outcome(lambda e=e: tokens.generate_signed_token(e["secret"], expiry=e.get("expiry", 15)))
+        assert ("error" in got) == ("error" in e), e
 
 
 def test_jwt_hs() -> None:
@@ -206,7 +211,17 @@ def test_jwt_hs() -> None:
         if "algorithms" in opts:
             opts["algorithms"] = tuple(opts["algorithms"])
         with at(d["now"]):
-            assert tokens.decode_jwt(d["token"], d["secret"], **opts) == d["result"]
+            assert tokens.decode_jwt(d["token"], d["secret"], **opts) == d["result"], d["options"]
+    for e in j["errors"]:
+        if "token" not in e:
+            continue  # spec v2 entries: run by test_jwt.py
+        expected = {k: e[k] for k in ("result", "error") if k in e}
+        with at(e["now"]):
+            if e["fn"] == "encode_jwt":
+                got = outcome(lambda e=e: tokens.encode_jwt({"sub": "42"}, e["secret"], **e["options"]))
+            else:
+                got = outcome(lambda e=e: tokens.decode_jwt(e["token"], e["secret"], **e["options"]))
+        assert got == expected, e
 
 
 def test_jwt_asym() -> None:
@@ -232,9 +247,50 @@ def test_jwt_asym() -> None:
         expected = {k: d[k] for k in ("result", "error") if k in d}
         with at(d["now"]):
             assert (
-                outcome(lambda d=d: tokens.decode_jwt_jwks(d["token"], j["jwks"], algorithms=tuple(d["algorithms"])))
+                outcome(
+                    lambda d=d: tokens.decode_jwt_jwks(
+                        d["token"], d.get("jwks", j["jwks"]), algorithms=tuple(d["algorithms"])
+                    )
+                )
                 == expected
+            ), d
+    small = j["small_rsa"]
+    for c in small["cases"]:
+        expected = {k: c[k] for k in ("result", "error") if k in c}
+        with at(c["now"]):
+            if c["via"] == "decode_jwt":
+                got = outcome(
+                    lambda c=c: tokens.decode_jwt(
+                        small["token"], small["public_spki"], algorithms=tuple(c["algorithms"])
+                    )
+                )
+            else:
+                got = outcome(
+                    lambda c=c: tokens.decode_jwt_jwks(
+                        small["token"], {"keys": [small["jwk"]]}, algorithms=tuple(c["algorithms"])
+                    )
+                )
+        assert got == expected, c
+
+
+def test_jwt_mldsa() -> None:
+    """Verify-only post-quantum vectors (RFC 9964); needs cryptography>=48."""
+    pytest.importorskip("cryptography.hazmat.primitives.asymmetric.mldsa")
+    j = V["jwt_mldsa"]
+    keys = j["keys"]
+    assert "PRIVATE" not in json.dumps(j) and all("priv" not in k["jwk"] for k in keys.values())
+    for v in j["verify"]:
+        expected = {k: v[k] for k in ("result", "error") if k in v}
+        with at(v["now"]):
+            got = outcome(
+                lambda v=v: tokens.decode_jwt(
+                    v["token"], keys[v["key"]]["public_spki"], algorithms=tuple(v["algorithms"])
+                )
             )
+        assert got == expected, (v["alg"], v["key"], v["algorithms"])
+    for d in j["jwks_decode"]:
+        with at(d["now"]):
+            assert tokens.decode_jwt_jwks(d["token"], j["jwks"], algorithms=tuple(d["algorithms"])) == d["result"]
 
 
 def test_secretbox() -> None:

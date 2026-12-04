@@ -12,7 +12,7 @@ pip install -e ".[dev]"
 pre-commit install
 ```
 
-## Checks (CI runs the same)
+## Checks (run these locally before pushing; GitHub Actions runs no tests)
 
 ```bash
 pytest -q                 # all tests, all frameworks
@@ -20,6 +20,31 @@ ruff check . && ruff format --check .
 mypy                      # strict
 bandit -q -r generateapikey generateApiKey.py
 ```
+
+JavaScript package, from the repo root (Node 24.7+ runs the ML-DSA tests; older Node skips them):
+
+```bash
+cd js
+npm ci
+npm run typecheck
+npm test
+npm run build && npm run test:smoke
+```
+
+Cross-language checks (from the repo root, after `npm run build`; Python needs the `crypto` extra):
+
+```bash
+python python/scripts/gen_vectors.py --check      # spec/vectors.json is up to date
+node js/test/interop.mjs make > /tmp/js.json && python python/scripts/interop.py verify /tmp/js.json
+python python/scripts/interop.py make > /tmp/py.json && node js/test/interop.mjs verify < /tmp/py.json
+```
+
+## Releases
+
+The version lives in 4 places: `python/pyproject.toml`, `python/generateapikey/__init__.py`,
+`js/package.json` and `js/src/index.ts` (`VERSION`). A test checks they match. Pushing a new
+version to `main` is what triggers a PyPI release; the workflow skips versions already on PyPI.
+The npm package is published by the maintainer.
 
 ## Guidelines
 

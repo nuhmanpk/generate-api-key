@@ -12,6 +12,9 @@ store them encrypted::
     totp_secret = box.decrypt(stored, aad=str(user.id))
 
 AES-256-GCM, random 96-bit nonce per message, optional associated data.
+With random nonces NIST SP 800-38D (section 8.3) limits one key to 2**32
+encryptions. That is far beyond TOTP-secret volumes, but if you encrypt at high
+volume (say every webhook payload) rotate keys well before it (see below).
 Key rotation: ``SecretBox(new_key, old_keys=[old_key])`` decrypts with any of
 them and always encrypts with the new one; ``box.needs_rotation(stored)`` tells
 you when to re-encrypt.
@@ -70,7 +73,16 @@ def _key_id(raw: bytes) -> str:
 
 
 class SecretBox:
-    """AES-256-GCM encryption with key rotation."""
+    """AES-256-GCM encryption with key rotation.
+
+    Each :meth:`encrypt` draws a random 96-bit nonce, so NIST SP 800-38D
+    (section 8.3) caps one key at 2**32 encryptions, counted across every
+    process and server that shares it. Past that, the chance of a repeated
+    nonce (which breaks GCM's confidentiality and integrity for that key) goes
+    over 2**-32. Rotate long before: make a new key with
+    :func:`generate_encryption_key`, build ``SecretBox(new_key, old_keys=[old_key])``
+    and re-encrypt stored values with :meth:`rotate`.
+    """
 
     def __init__(self, key: str, old_keys: Sequence[str] = ()):
         if isinstance(old_keys, str):
@@ -89,6 +101,7 @@ class SecretBox:
         """Encrypt ``plaintext``. ``aad`` (e.g. user id) must match on decrypt."""
         if not isinstance(plaintext, str):
             raise TypeError("plaintext must be a string.")
+        # Random nonce: safe up to 2**32 encryptions per key (NIST SP 800-38D 8.3).
         nonce = secrets.token_bytes(12)
         ct = self._keys[self._current_id].encrypt(nonce, plaintext.encode(), _aad(aad))
         return f"{_VERSION}.{self._current_id}.{_b64e(nonce + ct)}"

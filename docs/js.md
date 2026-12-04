@@ -1,6 +1,6 @@
 # generateapikey for JavaScript and TypeScript
 
-API reference for the npm package [`@nuhmanpk/generateapikey`](https://www.npmjs.com/package/@nuhmanpk/generateapikey) **0.6.0**.
+API reference for the npm package [`@nuhmanpk/generateapikey`](https://www.npmjs.com/package/@nuhmanpk/generateapikey) **0.7.0**.
 
 It covers API keys, checksums, storage hashing, scopes, key rotation and a key store, leak detection, API key auth middleware, TOTP/HOTP, recovery codes, one-time codes, attempt limiting, signed tokens, JWT, AES-GCM encryption at rest and QR codes. It has no runtime dependencies: everything uses Web Crypto (`globalThis.crypto`). It is written in TypeScript and ships its own types, as both ESM and CommonJS.
 
@@ -374,13 +374,15 @@ console.log(await verifyApiKey(null, plain)); // false
 const KDF_ITERATIONS = 100_000;
 function hashCode(code: string, pepper?: string | null, iterations?: number): Promise<string>;
 function verifyCode(code: unknown, hashed: unknown, pepper?: string | null): Promise<boolean>;
+function codeNeedsRehash(hashed: unknown, iterations?: number /* KDF_ITERATIONS */): boolean; // sync, never throws
 ```
 
 Salted PBKDF2-HMAC-SHA256 for short, low-entropy secrets: `pbkdf2-sha256$<iterations>$<b64url salt(16)>$<b64url dk(32)>`. The format is the same as Python's. A pepper is applied as `HMAC(subkey(pepper, "code"), code)` before PBKDF2. You rarely call these directly; `hashOtp` and `hashRecoveryCode` use them.
 
 - `hashCode` throws `RangeError` for a bad pepper or if `iterations` is not a positive integer.
 - `verifyCode` returns `false` for malformed input and never throws for it. It does throw for a bad pepper, or when the runtime refuses the iteration count (Workers above 100,000).
-- `verifyCode` only accepts stored iteration counts between **1,000 and 10,000,000**, as a guard against absurd stored values. `hashCode(code, pepper, 500)` succeeds, but the result **never verifies**. Don't go below 1,000, and stay at or below 100,000 if any verifier runs on Cloudflare Workers.
+- `verifyCode` only accepts stored iteration counts between **1,000 and 10,000,000**, written as plain decimal digits (`^[1-9][0-9]{3,7}$`: no sign, spaces, `_`, exponent, hex or leading zero, exactly as Python parses them), as a guard against absurd or edited stored values.
+- `codeNeedsRehash(stored, iterations)` returns `true` when the stored count differs from `iterations` (higher or lower) or the hash is malformed. Call it after a successful `verifyCode`, while you still have the code, and store a fresh `hashCode` when it returns `true`. `hashCode(code, pepper, 500)` succeeds, but the result **never verifies**. Don't go below 1,000, and stay at or below 100,000 if any verifier runs on Cloudflare Workers.
 
 ```ts
 import { KDF_ITERATIONS, hashCode, verifyCode } from "@nuhmanpk/generateapikey";
@@ -1062,7 +1064,7 @@ function findTotpStep(secret: OtpSecret, code: unknown, options?: VerifyTotpOpti
 ```
 
 - `totpUri` builds the `otpauth://totp/Issuer:account?secret=…&issuer=…` URI to render as a QR code. Non-default `algorithm`, `digits` and `period` are included in the URI, and so is `image`. The output is byte-identical to Python's `totp_uri`. Throws `RangeError` if `account` is empty, if `account` or `issuer` contains `:`, or if the secret is invalid.
-- `verifyTotp` / `findTotpStep` accept codes within `window` steps either side of now, to allow for clock drift. They accept strings, with spaces and `-` ignored, or non-negative integers, which are zero-padded. Anything else returns `false`/`null` and never throws. Every candidate step is checked, with no early exit.
+- `verifyTotp` / `findTotpStep` accept codes within `window` steps either side of now, to allow for clock drift. `window` must be an integer from 0 to `MAX_TOTP_WINDOW` (10), and `verifyHotp`'s `lookAhead` from 0 to `MAX_HOTP_LOOK_AHEAD` (100); other values throw `RangeError`, even for a malformed code. They accept strings, with spaces and `-` ignored, or non-negative integers, which are zero-padded. Anything else returns `false`/`null` and never throws. Every candidate step is checked, with no early exit.
 - **Replay protection:** `findTotpStep` returns the matched time step. Store it, and pass it back as `lastUsedStep`; that step and all earlier ones are then rejected.
 
 ```ts
@@ -1116,8 +1118,12 @@ console.log(hotpUri(secret, "alice@example.com", "Acme").startsWith("otpauth://h
 
 ```ts
 function steamCode(secret: OtpSecret, at?: number | null): Promise<string>; // 5 chars, HMAC-SHA1, 30 s steps
-function verifySteamCode(secret: OtpSecret, code: unknown, options?: { window?: number /* 1 */; at?: number | null }): Promise<boolean>;
+interface VerifySteamOptions { window?: number /* 1, range 0-10 */; at?: number | null; lastUsedStep?: number | null }
+function verifySteamCode(secret: OtpSecret, code: unknown, options?: VerifySteamOptions): Promise<boolean>;
+function findSteamStep(secret: OtpSecret, code: unknown, options?: VerifySteamOptions): Promise<number | null>;
 ```
+
+For replay protection, store the step `findSteamStep` returns and pass it back as `lastUsedStep`, as with `findTotpStep`.
 
 ```ts
 import { generateTotpSecret, steamCode, verifySteamCode } from "@nuhmanpk/generateapikey";
@@ -1309,8 +1315,8 @@ function verifySignedToken<T>(token: unknown, secret: string, options: { purpose
 interface TokenMeta<T> { data: T; jti: unknown; exp: number | null }
 ```
 
-- `secret` must have at least 16 characters, otherwise both functions throw `RangeError`. `generateSignedToken` also throws `RangeError` for a bad `expiry` and `TypeError` for a non-string `purpose` or `context`.
-- `verifySignedToken` returns `null` for a bad signature, purpose, context or expiry, or a malformed token (non-ASCII, or longer than 8192 characters). It never throws for those.
+- `secret` must have at least 16 characters and must not look like a public key (PEM, `ssh-…`, `ecdsa-sha2-…` or JWK JSON text), otherwise both functions throw `RangeError`. `NaN`/`Infinity` in `data` throw `RangeError` (they aren't JSON). `generateSignedToken` also throws `RangeError` for a bad `expiry` and `TypeError` for a non-string `purpose` or `context`.
+- `verifySignedToken` returns `null` for a bad signature, purpose, context or expiry (an `exp` that isn't a finite number counts as bad), or a malformed token (non-ASCII, or longer than 8192 characters). It never throws for those.
 - Each token carries a random `jti`. For single-use links, verify `withMeta: true` and store used `jti`s until `exp`.
 - Python and JS tokens verify in both directions.
 
@@ -1340,7 +1346,7 @@ Standard RFC 7519 JWTs, readable by any JWT library. `alg: none` is never produc
 
 ```ts
 type HsAlg = "HS256" | "HS384" | "HS512";
-type AsymAlg = "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "ES512" | "EdDSA";
+type AsymAlg = "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "ES512" | "EdDSA" | "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
 type JwtAlgorithm = HsAlg | AsymAlg;
 type AsymKey = string /* PEM */ | JsonWebKey | CryptoKey;
 
@@ -1348,13 +1354,15 @@ interface EncodeJwtOptions {
   algorithm?: JwtAlgorithm; // "HS256"
   expiry?: number | null; // minutes until exp, default 15; null = no exp
   issuer?: string | null; audience?: string | null;
-  headers?: Record<string, unknown>; // extra header fields such as kid (alg/typ are always set by the library)
+  headers?: Record<string, unknown>; // extra header fields such as kid (alg/typ are always set by the library; crit throws)
 }
 interface DecodeJwtOptions {
   algorithms?: readonly JwtAlgorithm[]; // pinned by YOU; default ["HS256"] (decodeJwtJwks: ["RS256"])
   issuer?: string | null; audience?: string | null; // aud may be a string or an array containing it
-  leeway?: number; // seconds of clock skew for exp/nbf, default 0
+  leeway?: number; // seconds of clock skew for exp/nbf, default 0; finite and >= 0
   requireExp?: boolean; // default true
+  verifyAud?: boolean; // default true; false skips the aud check (can't be combined with audience)
+  typ?: string | null; // e.g. "at+jwt": required header typ (case-insensitive, "application/" optional)
 }
 interface Jwks { keys: JsonWebKey[] }
 
@@ -1364,9 +1372,19 @@ function decodeJwtJwks<T>(token: unknown, jwks: Jwks, options?: DecodeJwtOptions
 ```
 
 - `encodeJwt` adds `iat`, `exp`, `iss` and `aud`, unless they are already in `claims`.
-- `decodeJwt` returns the claims, or `null` for any invalid token: bad signature, an `alg` not in `algorithms`, an expired token, a token used before `nbf`, a wrong `iss`/`aud`, a missing `exp` (unless `requireExp: false`), or a malformed token. It **throws only for programmer errors**: an empty or unknown `algorithms` list, or a plain string instead of an array (`RangeError`); a mix of HS and asymmetric algorithms in one call (`RangeError`, to protect against algorithm confusion); an HS secret shorter than 16 characters (`RangeError`); a key of the wrong type or curve for the algorithm (`RangeError`); or a runtime that can't import that key type (`Error`).
+- `encodeJwt` throws `RangeError` for `crit` in `headers` (no JWS extensions are implemented, so verifiers here reject it) and for `NaN`/`Infinity` in the claims.
+- `decodeJwt` returns the claims, or `null` for any invalid token: bad signature, an `alg` not in `algorithms`, an expired token, a token used before `nbf`, a wrong `iss`/`aud`, a missing `exp` (unless `requireExp: false`), a non-finite `exp`/`nbf`/`iat` (a future `iat` is fine), a `crit` header (RFC 7515 §4.1.11), a segment that isn't canonical unpadded base64url (each token has exactly one valid spelling), a header `typ` that doesn't match the `typ` option, or a malformed token. The claims are parsed only after the signature verifies.
+- **Audience:** with `audience`, the token's `aud` must equal it or be an array containing it. Without `audience`, a token that carries an `aud` is **rejected** (RFC 7519 §4.1.3), so a token issued for another service can't be replayed at yours. Pass `verifyAud: false` only if you check `aud` yourself.
+- `decodeJwt` **throws only for programmer errors**: an empty or unknown `algorithms` list, or a plain string instead of an array (`RangeError`); a mix of HS and asymmetric algorithms in one call (`RangeError`, to protect against algorithm confusion); an HS secret shorter than 16 characters or one that looks like a public key (`RangeError`); a `leeway` that isn't a finite number `>= 0`, or `audience` with `verifyAud: false` (`RangeError`); an empty or non-string `typ` (`TypeError`); an unparsable key or an RSA key under 2048 bits (`RangeError`); with one pinned algorithm, a key of the wrong type or curve (`RangeError`; with several, the token's header picks the algorithm, so a key that can't do it gives `null`); or a runtime that can't import that key type (`Error`).
 - **HS256/384/512** take a shared secret string of at least 16 characters.
 - **RS\*** (RSASSA-PKCS1-v1_5), **PS\*** (RSA-PSS, salt = hash length), **ES256/384/512** (P-256/P-384/P-521, raw `r‖s` signatures) and **EdDSA** (Ed25519) take an asymmetric key. RSA keys must be at least 2048 bits.
+- **ML-DSA-44/65/87** (FIPS 204, post-quantum; JOSE per RFC 9964, empty context) take an ML-DSA key: PEM PKCS#8/SPKI, an `AKP` JWK (`alg`, `pub`, and `priv` = the 32-byte seed for signing), or a `CryptoKey`. They need a runtime whose Web Crypto has ML-DSA (Node 24.7+, recent Chromium, Cloudflare Workers); elsewhere they throw `Error`. Signatures are 2420 / 3309 / 4627 bytes, so tokens are several KB; JWTs up to 16384 characters are accepted. HS* are already quantum-safe.
+
+```ts
+const pq = (await crypto.subtle.generateKey({ name: "ML-DSA-65" }, true, ["sign", "verify"])) as CryptoKeyPair;
+const t = await encodeJwt({ sub: "42" }, pq.privateKey, { algorithm: "ML-DSA-65", headers: { kid: "pq-1" } });
+await decodeJwt(t, await crypto.subtle.exportKey("jwk", pq.publicKey), { algorithms: ["ML-DSA-65"] });
+```
 
 **Accepted asymmetric key inputs** (the same PEM files Python's `cryptography` loads):
 
@@ -1417,7 +1435,29 @@ const jwks = { keys: [{ ...publicJwk, kid: "ed-1" }] };
 console.log((await decodeJwtJwks(ed, jwks, { algorithms: ["EdDSA"] }))?.sub); // "svc-b"
 ```
 
-`decodeJwtJwks` picks keys by the header `kid` (all keys if the token has none). It skips keys whose type doesn't fit the token's `alg`, as well as keys that fail to import, and returns the first set of claims that verifies, or `null`. It throws `RangeError` if `algorithms` is empty or starts with an HS algorithm. Fetching and caching the JWKS document is up to you, for example `await (await fetch(jwksUrl)).json()`.
+`decodeJwtJwks` picks keys by the header `kid` (all keys if the token has none). It skips keys whose type doesn't fit the token's `alg`; keys whose `use` isn't `"sig"`, whose `alg` isn't the token's (`"Ed25519"`, as Web Crypto exports it, counts as `"EdDSA"`) or whose `key_ops` lacks `"verify"` (RFC 7517 §4.2-4.4); RSA keys under 2048 bits; and keys that fail to import. It returns the first set of claims that verifies, or `null`. It throws `RangeError` if `algorithms` is empty or contains an HS algorithm, and for the same bad options as `decodeJwt`. Fetching and caching the JWKS document is up to you, for example `await (await fetch(jwksUrl)).json()`.
+
+### Choosing a JWT algorithm
+
+Measured through `encodeJwt` / `decodeJwt` with PEM keys and the claims `{ sub: "42", scope: "read" }`. Environment: Apple M3, single thread, Node 24.11.1. Higher is better for sign/s and verify/s.
+
+| Algorithm | Token length (chars) | Sign/s | Verify/s |
+|---|---|---|---|
+| `RS256` (RSA-2048) | 462 | 2,347 | 33,343 |
+| `ES256` (P-256) | 206 | 30,309 | 17,161 |
+| `EdDSA` (Ed25519) | 206 | 26,617 | 12,366 |
+| `ML-DSA-44` | 3,353 | 3,367 | 11,208 |
+| `ML-DSA-65` | 4,538 | 1,931 | 8,028 |
+| `ML-DSA-87` | 6,296 | 1,775 | 5,515 |
+
+- **One service signs and verifies its own tokens:** use `HS256`. A 256-bit secret is already quantum-safe.
+- **New public-key setup that needs quantum safety:** use `ML-DSA-65` (FIPS 204 category 3), on a runtime that has ML-DSA in Web Crypto. In Node it signs a little slower than `RS256` (1,931 vs 2,347 per second); `ML-DSA-44` signs faster (3,367). The cost is size: an `ML-DSA-65` token is 4,538 characters against 206 for `ES256`.
+- **Token size matters and you accept the quantum risk:** use `ES256` or `EdDSA`. Their tokens are the smallest here.
+- **Interop with older systems that only know RSA:** use `RS256`. It stays supported, as do ECDSA and EdDSA.
+
+`decodeJwt` accepts JWTs up to 16,384 characters, so ML-DSA-87 tokens fit. Check proxy, header and cookie limits before you send multi-KB tokens.
+
+**Key cache.** Keys given as PEM strings are imported once and kept in one 64-entry `CryptoKey` cache, keyed by use (sign or verify), algorithm and PEM. This cache is not new; the Python package added a matching 64-key cache in 0.7.0. JWKs and `CryptoKey`s are not cached: pass a `CryptoKey` you imported yourself to skip the import on every call.
 
 ---
 
@@ -1443,6 +1483,7 @@ class DecryptionError extends Error {}
 - `decrypt` throws `DecryptionError` for a malformed or tampered ciphertext, a mismatched `aad`, or a key that is not loaded ("no key for this ciphertext (was it rotated out?)").
 - `aad` (associated data) binds a ciphertext to a context, such as the user id, so a ciphertext can't be copied onto another user's row. No `aad` and `""` are equivalent.
 - `String(box)` and `console.log(box)` never show key material.
+- **Usage limit:** with random 96-bit nonces, NIST SP 800-38D §8.3 allows at most 2^32 encryptions per key, counted across every process that shares it. Rotate (`oldKeys` + `rotate`) well before that.
 
 ```ts
 import { DecryptionError, SecretBox, generateEncryptionKey, generateTotpSecret } from "@nuhmanpk/generateapikey";
@@ -1533,7 +1574,7 @@ npx @nuhmanpk/generateapikey totp -a alice@example.com -i Acme --qr
 | `--entropy` | Print the entropy in bits for the given length, charset and case, then exit. |
 | `--llms` | Print the bundled usage guide for AI coding agents, then exit. |
 | `--agent-rules` | Print a snippet for `AGENTS.md` / `CLAUDE.md` / `.cursor/rules`, then exit. |
-| `-V`, `--version` | Print `generate-api-key 0.6.0`. |
+| `-V`, `--version` | Print `generate-api-key 0.7.0`. |
 | `-h`, `--help` | Help. |
 
 ### MFA commands
@@ -1613,6 +1654,7 @@ npx @nuhmanpk/generateapikey recovery -n 8 --hash
 | `utils.subkey` | `subkey` (returns `Uint8Array`) | yes |
 | `hash_api_key` / `verify_api_key` | `hashApiKey` / `verifyApiKey` | yes |
 | `utils.hash_code` / `utils.verify_code` / `utils.KDF_ITERATIONS` | `hashCode` / `verifyCode` / `KDF_ITERATIONS` | yes |
+| `utils.code_needs_rehash` | `codeNeedsRehash` | yes |
 | — | `clearKeyCache` | no |
 | `parse_scopes`, `has_scope`, `has_all_scopes`, `has_any_scope` | `parseScopes`, `hasScope`, `hasAllScopes`, `hasAnyScope` | no |
 | `key_pattern` | `keyPattern` (+ `keyRegExp`) | no |
@@ -1624,7 +1666,8 @@ npx @nuhmanpk/generateapikey recovery -n 8 --hash
 | `mfa.find_totp_step`, `verify_totp` | `findTotpStep`, `verifyTotp` | yes |
 | `mfa.verify_hotp(look_ahead=)` | `verifyHotp({ lookAhead })` | yes |
 | `totp_uri`, `mfa.hotp_uri` | `totpUri`, `hotpUri` | no |
-| `steam_code`, `verify_steam_code` | `steamCode`, `verifySteamCode` | yes |
+| `steam_code`, `verify_steam_code(last_used_step=)`, `mfa.find_steam_step` | `steamCode`, `verifySteamCode({ lastUsedStep })`, `findSteamStep` | yes |
+| `mfa.MAX_TOTP_WINDOW`, `mfa.MAX_HOTP_LOOK_AHEAD` | `MAX_TOTP_WINDOW`, `MAX_HOTP_LOOK_AHEAD` | — |
 | `google_migration_uri` | `googleMigrationUri` | no |
 | `generate_recovery_codes`, `mfa.normalize_recovery_code` | `generateRecoveryCodes`, `normalizeRecoveryCode` | no |
 | `hash_recovery_code`, `verify_recovery_code` | `hashRecoveryCode`, `verifyRecoveryCode` | yes |
@@ -1633,7 +1676,7 @@ npx @nuhmanpk/generateapikey recovery -n 8 --hash
 | `AttemptLimiter(max_attempts, window, max_keys)` `.hit/.fail/.is_blocked/.remaining/.reset` | `AttemptLimiter({ maxAttempts, window, maxKeys })` `.hit/.fail/.isBlocked/.remaining/.reset` | no |
 | `limiters.RedisAttemptLimiter`, `limiters.AsyncRedisAttemptLimiter` | `RedisAttemptLimiter` (+ `REDIS_LIMITER_SCRIPT`) | yes |
 | `generate_signed_token`, `verify_signed_token(with_meta=)` | `generateSignedToken`, `verifySignedToken({ withMeta })` | yes |
-| `encode_jwt`, `decode_jwt(require_exp=)`, `decode_jwt_jwks` | `encodeJwt`, `decodeJwt({ requireExp })`, `decodeJwtJwks` | yes |
+| `encode_jwt`, `decode_jwt(require_exp=, verify_aud=, typ=)`, `decode_jwt_jwks` | `encodeJwt`, `decodeJwt({ requireExp, verifyAud, typ })`, `decodeJwtJwks` | yes |
 | `tokens.MIN_SECRET_LENGTH` | `MIN_SECRET_LENGTH` | — |
 | `crypto.SecretBox(key, old_keys)` `.encrypt/.decrypt/.needs_rotation/.rotate` | `await SecretBox.create(key, oldKeys)` `.encrypt/.decrypt/.needsRotation/.rotate` | yes (`needsRotation` no) |
 | `crypto.generate_encryption_key`, `crypto.DecryptionError` | `generateEncryptionKey`, `DecryptionError` | no |
@@ -1654,7 +1697,7 @@ npx @nuhmanpk/generateapikey recovery -n 8 --hash
 
 ## 16. Cross-language compatibility
 
-The JS package implements wire-format **spec v1** (`SPEC_VERSION === 1`). The contract between the two packages is [spec/SPEC.md](https://github.com/nuhmanpk/generate-api-key/blob/main/spec/SPEC.md), with test vectors generated from the Python implementation ([spec/vectors.json](https://github.com/nuhmanpk/generate-api-key/blob/main/spec/vectors.json)) that both test suites run. Python is normative.
+The JS package implements wire-format **spec v3** (`SPEC_VERSION === 3`). The contract between the two packages is [spec/SPEC.md](https://github.com/nuhmanpk/generate-api-key/blob/main/spec/SPEC.md), with test vectors generated from the Python implementation ([spec/vectors.json](https://github.com/nuhmanpk/generate-api-key/blob/main/spec/vectors.json)) that both test suites run. Python is normative.
 
 What this means in practice:
 
@@ -1672,8 +1715,8 @@ So you can, for example, issue keys from a Python admin tool and authenticate th
 |---|---|---|
 | `RangeError` | key generation (`generateApiKey`, `generateApiKeys`, `deriveApiKey`, `issueApiKey`, `rotateApiKey`, `KeyStore#create`), `buildCharset`, `entropyBits`, `randomKey`, `addDashes` | Bad `length`, `count`, `case`, `dashGroup` or `expiry`; a charset with fewer than 2 distinct characters; `minEntropy` not met; missing `secret`/`seed`; negative `graceMinutes`; empty `name` |
 | `RangeError` | `hashApiKey`, `verifyApiKey`, `hashCode`, `verifyCode`, `APIKeyAuth` constructor, … | `pepper` given but not a non-empty string; `iterations` not a positive integer |
-| `RangeError` | MFA functions | A secret under 10 bytes or not valid base32; `digits`/`algorithm`/`period` out of range; negative counter; empty or `:`-containing account/issuer; bad recovery or OTP parameters; bad migration accounts; limiter options ≤ 0 |
-| `RangeError` | `generateSignedToken`, `verifySignedToken`, `encodeJwt`, `decodeJwt`, `decodeJwtJwks` | Secret shorter than `MIN_SECRET_LENGTH` (16); bad `expiry`; bad/empty/mixed `algorithms`; wrong key type or curve; public key for signing; RSA key under 2048 bits; malformed PEM |
+| `RangeError` | MFA functions | A secret under 10 bytes or not valid base32; `digits`/`algorithm`/`period` out of range; negative counter; `window` not an integer in 0–10 or `lookAhead` not in 0–100; empty or `:`-containing account/issuer; bad recovery or OTP parameters; bad migration accounts; limiter options ≤ 0 |
+| `RangeError` | `generateSignedToken`, `verifySignedToken`, `encodeJwt`, `decodeJwt`, `decodeJwtJwks` | Secret shorter than `MIN_SECRET_LENGTH` (16) or one that looks like a PEM/SSH/JWK key; bad `expiry`; bad/empty/mixed `algorithms`; bad `leeway`; `audience` with `verifyAud: false`; `crit` in `encodeJwt` headers; `NaN`/`Infinity` in claims or data; wrong key type or curve (with one pinned algorithm); public key for signing; RSA key under 2048 bits (sign and verify); malformed PEM |
 | `RangeError` | `SecretBox.create`, `SqlKeyStorage`, scanning functions, `qr*` | Encryption key not 32 bytes of base64url; non-identifier table name; empty prefix or invalid rule id; data too large for a QR code or bad `scale` |
 | `TypeError` | `generateApiKey`, `APIKeyAuth`, `SecretBox`, tokens, OTP/recovery hashing, `buildCharset` | `secret`/`seed` passed to `generateApiKey`; non-numeric `expiry`; `lookup` not a function; `previousPeppers`/`requiredScopes`/`oldKeys` given as a string; non-string plaintext/aad/purpose/context; non-ASCII code to `hashOtp` or `normalizeRecoveryCode`; non-string charset |
 | `AuthError` | `APIKeyAuth#authenticate`, `authenticateRequest` (the adapters convert it into a response) | `status` 401 `"Missing API key."` / `"Invalid API key."`, 403 `"Insufficient scope."`, 429 `"Too many invalid API keys. Try again later."` |

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "generateapikey"
-version = "0.6.0"  # keep in sync with generateapikey/__init__.py (tested)
+version = "0.7.0"  # keep in sync with generateapikey/__init__.py (tested)
 description = "Zero-dependency API keys and MFA for Python: secure keys, hashing, scopes, rotation, TOTP, recovery codes, JWT, and 10 framework integrations."
 readme = "README.md"
 license = { text = "MIT" }

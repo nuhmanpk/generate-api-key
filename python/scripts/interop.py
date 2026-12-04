@@ -19,7 +19,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa, rsa
 
 import generateapikey as g
 from generateapikey import mfa, tokens, utils
@@ -27,7 +27,17 @@ from generateapikey.crypto import SecretBox, generate_encryption_key
 
 PEPPER = "interop-pepper"
 SECRET = "interop-signing-secret-0123456789"
-ALGS = {"RS256": "rsa", "PS384": "rsa", "ES256": "p256", "ES384": "p384", "ES512": "p521", "EdDSA": "ed25519"}
+ALGS = {
+    "RS256": "rsa",
+    "PS384": "rsa",
+    "ES256": "p256",
+    "ES384": "p384",
+    "ES512": "p521",
+    "EdDSA": "ed25519",
+    "ML-DSA-44": "mldsa44",
+    "ML-DSA-65": "mldsa65",
+    "ML-DSA-87": "mldsa87",
+}
 
 
 def _new(kind: str) -> Any:
@@ -37,6 +47,9 @@ def _new(kind: str) -> Any:
         "p384": lambda: ec.generate_private_key(ec.SECP384R1()),
         "p521": lambda: ec.generate_private_key(ec.SECP521R1()),
         "ed25519": ed25519.Ed25519PrivateKey.generate,
+        "mldsa44": mldsa.MLDSA44PrivateKey.generate,
+        "mldsa65": mldsa.MLDSA65PrivateKey.generate,
+        "mldsa87": mldsa.MLDSA87PrivateKey.generate,
     }[kind]()
 
 

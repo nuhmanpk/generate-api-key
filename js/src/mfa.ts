@@ -6,7 +6,8 @@
 
 import { alphabet } from "./charsets.js";
 import { b32decodePadded, b32encode, b64std, be64, concat, isAscii, safeEquals, toHex, utf8 } from "./internal/bytes.js";
-import { type Hash, digest, hmac, hmacKey, randomBytes } from "./internal/webcrypto.js";
+import { type Hash, type MacKey, digest, hmac, hmacKey, randomBytes } from "./internal/webcrypto.js";
+import { JsHmac } from "./internal/sha.js";
 import { ApiKey, addDashes, hashCode, randomKey, verifyCode } from "./keys.js";
 
 export type OtpAlgorithm = "sha1" | "sha256" | "sha512";
@@ -83,8 +84,28 @@ export interface TotpOptions extends HotpOptions {
   period?: number;
 }
 
-function hmacKeyFor(secret: OtpSecret, hash: Hash): Promise<CryptoKey> {
+/** Per-call key for a user's secret (never cached). Pass it to {@link wipe} when done. */
+function hmacKeyFor(secret: OtpSecret, hash: Hash): Promise<MacKey> {
   return hmacKey(decodeSecret(secret), hash, false);
+}
+
+/** Overwrite a per-call JS HMAC key (a user secret); Web Crypto keys are opaque. */
+function wipe(key: MacKey): void {
+  if (key instanceof JsHmac) key.destroy();
+}
+
+/** Largest ``window`` for TOTP / Steam verification (same as Python's ``MAX_TOTP_WINDOW``). */
+export const MAX_TOTP_WINDOW = 10;
+/** Largest ``lookAhead`` for {@link verifyHotp} (same as Python's ``MAX_HOTP_LOOK_AHEAD``). */
+export const MAX_HOTP_LOOK_AHEAD = 100;
+
+/**
+ * Bounds the guess probability ((2w+1)/10^digits per attempt) and the HMACs per
+ * call; out-of-range values are programmer errors.
+ */
+function checkRange(name: string, value: unknown, high: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > high) throw new RangeError(`${name} must be an integer between 0 and ${high}.`);
+  return value;
 }
 
 function truncate(mac: Uint8Array): number {
@@ -92,7 +113,7 @@ function truncate(mac: Uint8Array): number {
   return ((mac[off]! << 24) | (mac[off + 1]! << 16) | (mac[off + 2]! << 8) | mac[off + 3]!) & 0x7fffffff;
 }
 
-async function hotpWithKey(key: CryptoKey, counter: number | bigint, digits: number): Promise<string> {
+async function hotpWithKey(key: MacKey, counter: number | bigint, digits: number): Promise<string> {
   const mac = await hmac(key, be64(counter));
   return String(truncate(mac) % 10 ** digits).padStart(digits, "0");
 }
@@ -106,7 +127,12 @@ export async function hotp(secret: OtpSecret, counter: number | bigint, options:
   const digits = options.digits ?? 6;
   const hash = check(digits, options.algorithm ?? "sha1");
   checkCounter(counter);
-  return hotpWithKey(await hmacKeyFor(secret, hash), counter, digits);
+  const key = await hmacKeyFor(secret, hash);
+  try {
+    return await hotpWithKey(key, counter, digits);
+  } finally {
+    wipe(key);
+  }
 }
 
 function checkPeriod(period: number): void {
@@ -129,7 +155,7 @@ export function totpNow(secret: OtpSecret, options: TotpOptions = {}): Promise<s
 }
 
 export interface VerifyTotpOptions extends TotpOptions {
-  /** Steps either side accepted for clock drift. Default 1. */
+  /** Steps either side accepted for clock drift: an integer 0-10 ({@link MAX_TOTP_WINDOW}). Default 1. */
   window?: number;
   /** Unix time in seconds (default now). */
   at?: number | null;
@@ -143,21 +169,27 @@ export interface VerifyTotpOptions extends TotpOptions {
  * checked (no early exit).
  */
 export async function findTotpStep(secret: OtpSecret, code: unknown, options: VerifyTotpOptions = {}): Promise<number | null> {
+  const window = checkRange("window", options.window ?? 1, MAX_TOTP_WINDOW);
   const digits = options.digits ?? 6;
   const c = cleanCode(code, digits);
   if (c === null || !isNumeric(c, digits)) return null;
   const period = options.period ?? 30;
   checkPeriod(period);
   const hash = check(digits, options.algorithm ?? "sha1");
-  const key = await hmacKeyFor(secret, hash);
-  const window = options.window ?? 1;
   const current = Math.floor((options.at ?? nowSeconds()) / period);
   const steps: number[] = [];
   for (let s = current - window; s <= current + window; s++) {
     if (s < 0 || (options.lastUsedStep != null && s <= options.lastUsedStep)) continue;
     steps.push(s);
   }
-  const codes = await Promise.all(steps.map((s) => hotpWithKey(key, s, digits)));
+  if (!steps.length) return null;
+  const key = await hmacKeyFor(secret, hash);
+  let codes: string[];
+  try {
+    codes = await Promise.all(steps.map((s) => hotpWithKey(key, s, digits)));
+  } finally {
+    wipe(key);
+  }
   let match: number | null = null;
   for (let i = 0; i < steps.length; i++) if (safeEquals(codes[i], c)) match = steps[i]!;
   return match;
@@ -170,16 +202,24 @@ export async function verifyTotp(secret: OtpSecret, code: unknown, options: Veri
 
 /**
  * Check an HOTP ``code`` against ``counter … counter + lookAhead``. Returns the
- * **next counter** to store (always >= 1) or null.
+ * **next counter** to store (always >= 1) or null. ``lookAhead`` is an integer
+ * 0-100 ({@link MAX_HOTP_LOOK_AHEAD}), default 0.
  */
 export async function verifyHotp(secret: OtpSecret, code: unknown, counter: number, options: HotpOptions & { lookAhead?: number } = {}): Promise<number | null> {
+  const lookAhead = checkRange("lookAhead", options.lookAhead ?? 0, MAX_HOTP_LOOK_AHEAD);
   const digits = options.digits ?? 6;
   const c = cleanCode(code, digits);
   if (c === null || !isNumeric(c, digits)) return null;
-  const key = await hmacKeyFor(secret, check(digits, options.algorithm ?? "sha1"));
+  const hash = check(digits, options.algorithm ?? "sha1");
   checkCounter(counter);
-  const counters = Array.from({ length: (options.lookAhead ?? 0) + 1 }, (_, i) => counter + i);
-  const codes = await Promise.all(counters.map((n) => hotpWithKey(key, n, digits)));
+  const key = await hmacKeyFor(secret, hash);
+  const counters = Array.from({ length: lookAhead + 1 }, (_, i) => counter + i);
+  let codes: string[];
+  try {
+    codes = await Promise.all(counters.map((n) => hotpWithKey(key, n, digits)));
+  } finally {
+    wipe(key);
+  }
   let match: number | null = null;
   for (let i = 0; i < counters.length; i++) if (safeEquals(codes[i], c) && match === null) match = counters[i]! + 1;
   return match;
@@ -191,10 +231,7 @@ export async function verifyHotp(secret: OtpSecret, code: unknown, counter: numb
 
 const STEAM_ALPHABET = "23456789BCDFGHJKMNPQRTVWXY";
 
-/** Steam Guard style 5-character code (HMAC-SHA1, 30 s steps). */
-export async function steamCode(secret: OtpSecret, at?: number | null): Promise<string> {
-  const t = at ?? nowSeconds();
-  const mac = await hmac(await hmacKeyFor(secret, "SHA-1"), be64(Math.floor(t / 30)));
+function steamFromMac(mac: Uint8Array): string {
   let v = truncate(mac);
   let out = "";
   for (let i = 0; i < 5; i++) {
@@ -204,16 +241,58 @@ export async function steamCode(secret: OtpSecret, at?: number | null): Promise<
   return out;
 }
 
-/** True if a Steam Guard style ``code`` is valid now (case-insensitive, no early exit). */
-export async function verifySteamCode(secret: OtpSecret, code: unknown, options: { window?: number; at?: number | null } = {}): Promise<boolean> {
-  if (typeof code !== "string" || Array.from(code).length !== 5) return false;
+/** Steam Guard style 5-character code (HMAC-SHA1, 30 s steps). */
+export async function steamCode(secret: OtpSecret, at?: number | null): Promise<string> {
+  const t = at ?? nowSeconds();
+  const key = await hmacKeyFor(secret, "SHA-1");
+  try {
+    return steamFromMac(await hmac(key, be64(Math.floor(t / 30))));
+  } finally {
+    wipe(key);
+  }
+}
+
+export interface VerifySteamOptions {
+  /** Steps either side accepted for clock drift: an integer 0-10 ({@link MAX_TOTP_WINDOW}). Default 1. */
+  window?: number;
+  /** Unix time in seconds (default now). */
+  at?: number | null;
+  /** Reject this step and older ones (replay protection). */
+  lastUsedStep?: number | null;
+}
+
+/**
+ * The 30 s time step a Steam Guard style ``code`` matches, or null
+ * (case-insensitive, every candidate checked, no early exit). Store it and pass
+ * it back as ``lastUsedStep`` so the same code can't be replayed.
+ */
+export async function findSteamStep(secret: OtpSecret, code: unknown, options: VerifySteamOptions = {}): Promise<number | null> {
+  const window = checkRange("window", options.window ?? 1, MAX_TOTP_WINDOW);
+  if (typeof code !== "string" || Array.from(code).length !== 5) return null;
   const t = options.at ?? nowSeconds();
-  const window = options.window ?? 1;
   const wanted = code.toUpperCase();
-  const codes = await Promise.all(Array.from({ length: 2 * window + 1 }, (_, i) => steamCode(secret, t + (i - window) * 30)));
-  let ok = false;
-  for (const c of codes) if (safeEquals(c, wanted)) ok = true;
-  return ok;
+  const steps: number[] = [];
+  for (let k = -window; k <= window; k++) {
+    const step = Math.floor((t + k * 30) / 30); // same step as steamCode(secret, t + k * 30)
+    if (step < 0 || (options.lastUsedStep != null && step <= options.lastUsedStep)) continue;
+    steps.push(step);
+  }
+  if (!steps.length) return null;
+  const key = await hmacKeyFor(secret, "SHA-1");
+  let codes: string[];
+  try {
+    codes = await Promise.all(steps.map(async (s) => steamFromMac(await hmac(key, be64(s)))));
+  } finally {
+    wipe(key);
+  }
+  let match: number | null = null;
+  for (let i = 0; i < steps.length; i++) if (safeEquals(codes[i], wanted)) match = steps[i]!;
+  return match;
+}
+
+/** True if a Steam Guard style ``code`` is valid now (case-insensitive, no early exit). Options as {@link findSteamStep}. */
+export async function verifySteamCode(secret: OtpSecret, code: unknown, options: VerifySteamOptions = {}): Promise<boolean> {
+  return (await findSteamStep(secret, code, options)) !== null;
 }
 
 // ---------------------------------------------------------------------------

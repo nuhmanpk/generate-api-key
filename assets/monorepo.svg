@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-label="One library, two languages: the PyPI package and the npm package both implement spec v1 and verify each other's keys, hashes, codes, tokens and JWTs">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-label="One library, two languages: the PyPI package and the npm package both implement spec v2 and verify each other's keys, hashes, codes, tokens and JWTs">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#f4f7fb"/>
@@ -45,7 +45,7 @@
     <rect x="60" y="182" width="360" height="22" fill="url(#py)"/>
   </g>
   <text x="90" y="182" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#ffffff">Python · PyPI</text>
-  <text x="390" y="182" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#ffe08a">0.6.0</text>
+  <text x="390" y="182" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#ffe08a">0.7.0</text>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#cfe7ff">
     <text x="90" y="240"><tspan fill="#6b8299">$</tspan> pip install generateapikey</text>
     <text x="90" y="278">hash_api_key(key, pepper)</text>
@@ -65,7 +65,7 @@
     <rect x="780" y="182" width="360" height="22" fill="url(#js)"/>
   </g>
   <text x="810" y="182" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#ffffff">TypeScript · npm</text>
-  <text x="1110" y="182" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#ffe08a">0.6.0</text>
+  <text x="1110" y="182" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#ffe08a">0.7.0</text>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#cfe7ff">
     <text x="810" y="240"><tspan fill="#6b8299">$</tspan> npm i @nuhmanpk/generateapikey</text>
     <text x="810" y="278">await hashApiKey(key, pepper)</text>
@@ -84,7 +84,7 @@
     <rect x="500" y="215" width="200" height="150" rx="20" fill="#ffffff"/>
   </g>
   <rect x="500" y="215" width="200" height="8" rx="4" fill="url(#gold)"/>
-  <text x="600" y="262" text-anchor="middle" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#1b2633">spec v1</text>
+  <text x="600" y="262" text-anchor="middle" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#1b2633">spec v2</text>
   <text x="600" y="290" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#4d6378">SPEC.md</text>
   <text x="600" y="310" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#4d6378">vectors.json</text>
   <text x="600" y="342" text-anchor="middle" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#6b8299">generated from Python</text>

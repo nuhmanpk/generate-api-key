@@ -5,7 +5,11 @@
  * newly signed tokens byte-identical to the Python package's output.
  */
 
+/** Printable ASCII other than ``"`` and ``\\``: written as-is by both Python and JS. */
+const PLAIN = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/;
+
 function escapeString(s: string): string {
+  if (PLAIN.test(s)) return '"' + s + '"';
   let out = '"';
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
@@ -43,10 +47,12 @@ function pyFloat(x: number): string {
   return (neg ? "-" : "") + body;
 }
 
+/**
+ * Python ``json.dumps(..., allow_nan=False)``: NaN and ±Infinity aren't JSON
+ * (RFC 8259) and an ``exp`` of Infinity would never expire, so they throw.
+ */
 function number(x: number): string {
-  if (Number.isNaN(x)) return "NaN";
-  if (x === Infinity) return "Infinity";
-  if (x === -Infinity) return "-Infinity";
+  if (!Number.isFinite(x)) throw new RangeError("Out of range float values are not JSON compliant: " + String(x));
   // JSON has one number type; integral values are written as ints (Python ints).
   if (Number.isInteger(x)) return Object.is(x, -0) ? "-0.0" : BigInt(x).toString();
   return pyFloat(x);
@@ -86,6 +92,6 @@ export function pyStr(v: unknown): string {
   if (v === null || v === undefined) return "None";
   if (v === true) return "True";
   if (v === false) return "False";
-  if (typeof v === "number") return number(v);
+  if (typeof v === "number") return Number.isFinite(v) ? number(v) : Number.isNaN(v) ? "nan" : v > 0 ? "inf" : "-inf";
   return pyDumps(v);
 }

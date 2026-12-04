@@ -35,6 +35,12 @@ export interface Alphabet {
 }
 
 const cache = new Map<string, Alphabet>();
+// One-entry memo of the last successful lookup: skips building the cache id for
+// the common repeated call. Module-level mutable state is fine: JS runs this
+// synchronously on one thread, and it is only set after validation succeeded.
+let lastCharset: string | null = null;
+let lastCase: string | null = null;
+let last: Alphabet | null = null;
 
 /**
  * Resolve a preset name (or a literal string of characters) and apply ``case``.
@@ -47,10 +53,11 @@ export function buildCharset(charset: CharsetName | (string & {}) = "alphanumeri
 
 /** @internal */
 export function alphabet(charset: string, caseMode: Case = "mixed"): Alphabet {
+  if (last !== null && charset === lastCharset && caseMode === lastCase) return last;
   if (typeof charset !== "string") throw new TypeError("charset must be a string.");
   const id = caseMode + "\u0000" + charset;
   const hit = cache.get(id);
-  if (hit) return hit;
+  if (hit) return remember(charset, caseMode, hit);
   let chars: string = Object.prototype.hasOwnProperty.call(CHARSETS, charset) ? CHARSETS[charset as CharsetName] : charset;
   if (caseMode === "lower") chars = chars.toLowerCase();
   else if (caseMode === "upper") chars = chars.toUpperCase();
@@ -65,7 +72,14 @@ export function alphabet(charset: string, caseMode: Case = "mixed"): Alphabet {
     ascii: points.every((c) => c.length === 1 && c.charCodeAt(0) < 0x80),
   });
   if (cache.size < 256) cache.set(id, result);
-  return result;
+  return remember(charset, caseMode, result);
+}
+
+function remember(charset: string, caseMode: Case, a: Alphabet): Alphabet {
+  lastCharset = charset;
+  lastCase = caseMode;
+  last = a;
+  return a;
 }
 
 /** Bits of entropy in a random key of ``length`` drawn from ``charset``. */

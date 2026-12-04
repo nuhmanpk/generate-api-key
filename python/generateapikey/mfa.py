@@ -19,7 +19,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Optional, Union
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from . import ApiKey
@@ -28,6 +28,7 @@ from .utils import add_dashes, build_charset, hash_code, random_key, safe_equals
 
 __all__ = [
     "AttemptLimiter",
+    "find_steam_step",
     "find_totp_step",
     "generate_otp",
     "generate_recovery_codes",
@@ -76,15 +77,33 @@ def _normalize_secret(secret: str) -> str:
     return secret.replace(" ", "").replace("-", "").upper().rstrip("=")
 
 
+_B32 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+_B32_TO_INT32 = bytes.maketrans(_B32, b"0123456789ABCDEFGHIJKLMNOPQRSTUV")  # int(x, 32) digits
+_B32_TAIL_OK = frozenset((0, 2, 4, 5, 7))  # unpadded lengths mod 8 that b32decode accepts
+
+
+def _b32decode(s: str) -> bytes:
+    """``base64.b32decode(s + padding)`` for an upper-case unpadded string, ~5x faster.
+
+    Same bytes and the same accepted/rejected inputs (fuzz-tested); raises ValueError.
+    """
+    b = s.encode("ascii")  # UnicodeEncodeError is a ValueError
+    n = len(b)
+    if n % 8 not in _B32_TAIL_OK or b.translate(None, _B32):
+        raise ValueError("invalid base32")
+    nbytes = n * 5 // 8
+    if not nbytes:
+        return b""
+    return (int(b.translate(_B32_TO_INT32), 32) >> (n * 5 - nbytes * 8)).to_bytes(nbytes, "big")
+
+
 def _decode_secret(secret: Union[str, bytes]) -> bytes:
     if isinstance(secret, bytes):
         raw = secret
     elif isinstance(secret, str):
-        s = _normalize_secret(secret)
-        s += "=" * (-len(s) % 8)
         try:
-            raw = base64.b32decode(s)
-        except Exception as e:  # binascii.Error
+            raw = _b32decode(_normalize_secret(secret))
+        except ValueError as e:
             raise ValueError("secret must be a base32 string.") from e
     else:
         raise TypeError("secret must be a base32 str or bytes.")
@@ -125,15 +144,31 @@ def _valid_numeric(code: str, digits: int) -> bool:
     return len(code) == digits and code.isdigit()
 
 
+# Each extra step/counter accepted is another chance for a guessed code to pass
+# ((2w+1) / 10**digits per guess) and another HMAC per call, so cap them.
+MAX_TOTP_WINDOW = 10
+MAX_HOTP_LOOK_AHEAD = 100
+
+
+def _check_range(name: str, value: object, high: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= high:
+        raise ValueError(f"{name} must be an integer between 0 and {high}.")
+
+
 def hotp(secret: Union[str, bytes], counter: int, *, digits: int = 6, algorithm: str = "sha1") -> str:
     """Return the HOTP code for ``counter`` (RFC 4226)."""
     digest = _check(digits, algorithm)
     if counter < 0:
         raise ValueError("counter must be non-negative.")
-    mac = hmac.new(_decode_secret(secret), struct.pack(">Q", counter), digest).digest()
-    offset = mac[-1] & 0x0F
-    value = struct.unpack(">I", mac[offset : offset + 4])[0] & 0x7FFFFFFF
-    return str(value % 10**digits).zfill(digits)
+    return _hotp_code(hmac.new(_decode_secret(secret), _BE64(counter), digest).digest(), digits)
+
+
+_BE64 = struct.Struct(">Q").pack
+_BE32_AT = struct.Struct(">I").unpack_from
+
+
+def _hotp_code(mac: bytes, digits: int) -> str:
+    return str((_BE32_AT(mac, mac[-1] & 0x0F)[0] & 0x7FFFFFFF) % 10**digits).zfill(digits)
 
 
 def totp(
@@ -172,7 +207,9 @@ def find_totp_step(
     ``window`` steps either side are accepted to tolerate clock drift. Store
     the returned step and pass it back as ``last_used_step`` so the same code
     can't be replayed.
+    ``window`` must be 0..10 (:data:`MAX_TOTP_WINDOW`); larger values raise ValueError.
     """
+    _check_range("window", window, MAX_TOTP_WINDOW)
     code = _clean_code(code, digits)
     if code is None or not _valid_numeric(code, digits):
         return None
@@ -181,11 +218,16 @@ def find_totp_step(
     t = time.time() if at is None else at
     current = int(t // period)
     match = None
+    base = None
     for step in range(current - window, current + window + 1):
         if step < 0 or (last_used_step is not None and step <= last_used_step):
             continue
+        if base is None:  # decode the secret once, keyed HMAC state reused per step
+            base = hmac.new(_decode_secret(secret), digestmod=_check(digits, algorithm))
+        h = base.copy()
+        h.update(_BE64(step))
         # check all candidates; no early exit
-        if safe_equals(hotp(secret, step, digits=digits, algorithm=algorithm), code):
+        if safe_equals(_hotp_code(h.digest(), digits), code):
             match = step
     return match
 
@@ -198,12 +240,8 @@ def verify_totp(secret: Union[str, bytes], code: object, **options: Any) -> bool
 _STEAM_ALPHABET = "23456789BCDFGHJKMNPQRTVWXY"
 
 
-def steam_code(secret: Union[str, bytes], at: Optional[float] = None) -> str:
-    """Steam Guard style 5-character code (HMAC-SHA1, 30 s steps, Steam's alphabet)."""
-    t = time.time() if at is None else at
-    mac = hmac.new(_decode_secret(secret), struct.pack(">Q", int(t // 30)), hashlib.sha1).digest()
-    offset = mac[-1] & 0x0F
-    value = struct.unpack(">I", mac[offset : offset + 4])[0] & 0x7FFFFFFF
+def _steam_from_mac(mac: bytes) -> str:
+    value = _BE32_AT(mac, mac[-1] & 0x0F)[0] & 0x7FFFFFFF
     out = []
     for _ in range(5):
         value, rem = divmod(value, 26)
@@ -211,16 +249,59 @@ def steam_code(secret: Union[str, bytes], at: Optional[float] = None) -> str:
     return "".join(out)
 
 
-def verify_steam_code(secret: Union[str, bytes], code: object, *, window: int = 1, at: Optional[float] = None) -> bool:
-    """True if a Steam Guard style ``code`` is valid now (case-insensitive, no early exit)."""
-    if not isinstance(code, str) or len(code) != 5:
-        return False
+def steam_code(secret: Union[str, bytes], at: Optional[float] = None) -> str:
+    """Steam Guard style 5-character code (HMAC-SHA1, 30 s steps, Steam's alphabet)."""
     t = time.time() if at is None else at
-    ok = False
-    for step in range(-window, window + 1):
-        if safe_equals(steam_code(secret, t + step * 30), code.upper()):
-            ok = True
-    return ok
+    return _steam_from_mac(hmac.new(_decode_secret(secret), _BE64(int(t // 30)), hashlib.sha1).digest())
+
+
+def find_steam_step(
+    secret: Union[str, bytes],
+    code: object,
+    *,
+    window: int = 1,
+    at: Optional[float] = None,
+    last_used_step: Optional[int] = None,
+) -> Optional[int]:
+    """Return the 30 s time step a Steam Guard style ``code`` matches, or None.
+
+    Case-insensitive, checks every candidate (no early exit). ``window`` must be
+    0..10. Store the returned step and pass it back as ``last_used_step`` so the
+    same code can't be replayed.
+    """
+    _check_range("window", window, MAX_TOTP_WINDOW)
+    if not isinstance(code, str) or len(code) != 5:
+        return None
+    code = code.upper()
+    t = time.time() if at is None else at
+    match = None
+    base = None
+    for k in range(-window, window + 1):
+        step = int((t + k * 30) // 30)  # same step as steam_code(secret, t + k * 30)
+        if step < 0 or (last_used_step is not None and step <= last_used_step):
+            continue
+        if base is None:  # decode the secret once, keyed HMAC state reused per step
+            base = hmac.new(_decode_secret(secret), digestmod=hashlib.sha1)
+        h = base.copy()
+        h.update(_BE64(step))
+        if safe_equals(_steam_from_mac(h.digest()), code):
+            match = step
+    return match
+
+
+def verify_steam_code(
+    secret: Union[str, bytes],
+    code: object,
+    *,
+    window: int = 1,
+    at: Optional[float] = None,
+    last_used_step: Optional[int] = None,
+) -> bool:
+    """True if a Steam Guard style ``code`` is valid now (case-insensitive, no early exit).
+
+    Options as :func:`find_steam_step`; use that to get the step for replay protection.
+    """
+    return find_steam_step(secret, code, window=window, at=at, last_used_step=last_used_step) is not None
 
 
 def _varint(n: int) -> bytes:
@@ -283,13 +364,22 @@ def verify_hotp(
     """Check an HOTP ``code`` against ``counter`` .. ``counter + look_ahead``.
 
     Returns the **next counter** to store (always >= 1, so truthy) or None.
+    ``look_ahead`` must be 0..100 (:data:`MAX_HOTP_LOOK_AHEAD`); larger values raise ValueError.
     """
+    _check_range("look_ahead", look_ahead, MAX_HOTP_LOOK_AHEAD)
     code = _clean_code(code, digits)
     if code is None or not _valid_numeric(code, digits):
         return None
+    digest = _check(digits, algorithm)
+    if counter < 0:
+        raise ValueError("counter must be non-negative.")
+    base = hmac.new(_decode_secret(secret), digestmod=digest)  # decoded once, state reused
     match = None
     for c in range(counter, counter + look_ahead + 1):
-        if safe_equals(hotp(secret, c, digits=digits, algorithm=algorithm), code) and match is None:
+        h = base.copy()
+        h.update(_BE64(c))
+        # check all candidates; no early exit
+        if safe_equals(_hotp_code(h.digest(), digits), code) and match is None:
             match = c + 1
     return match
 
@@ -304,11 +394,13 @@ def _otpauth_uri(kind: str, secret: str, account: str, issuer: Optional[str], pa
     label = quote(account, safe="@")
     if issuer:
         label = f"{quote(issuer, safe='@')}:{label}"
-    query = {"secret": _normalize_secret(secret)}
+    # Same bytes as urlencode(query, quote_via=quote): values are quoted with safe="", keys are
+    # written as-is, so any new param key must be URL-safe ([a-z] today).
+    query = ["secret=" + quote(_normalize_secret(secret), safe="")]
     if issuer:
-        query["issuer"] = issuer
-    query.update(params)
-    return f"otpauth://{kind}/{label}?{urlencode(query, quote_via=quote)}"
+        query.append("issuer=" + quote(issuer, safe=""))
+    query.extend(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
+    return f"otpauth://{kind}/{label}?{'&'.join(query)}"
 
 
 def totp_uri(

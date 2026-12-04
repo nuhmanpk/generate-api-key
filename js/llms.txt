@@ -28,6 +28,7 @@ Wire formats: https://github.com/nuhmanpk/generate-api-key/blob/main/spec/SPEC.m
 | Brute-force protection | `new AttemptLimiter()`; call `hit(id)` BEFORE verifying. Shared: `RedisAttemptLimiter` |
 | Magic links / reset links | `await generateSignedToken(secret, data, { purpose, context })` / `verifySignedToken` |
 | Standard JWT | `await encodeJwt(claims, secret)` / `await decodeJwt(token, secret, { algorithms })` |
+| Quantum-safe JWT signatures | `await encodeJwt(claims, privateKey, { algorithm: "ML-DSA-65" })` / `await decodeJwt(token, publicKey, { algorithms: ["ML-DSA-65"] })` |
 | Encrypt TOTP secrets at rest | `const box = await SecretBox.create(key)`; `await box.encrypt(s, userId)` |
 | QR code for TOTP setup | `import { qrSvg } from "@nuhmanpk/generateapikey/qr"` |
 | Find leaked keys | `findKeys(text, "sk")`, `gitleaksRule("sk", "acme-key")` |
@@ -43,12 +44,37 @@ Wire formats: https://github.com/nuhmanpk/generate-api-key/blob/main/spec/SPEC.m
    **unix seconds** (not milliseconds).
 3. Store only hashes. Verify with `verify*` functions (constant-time). Never compare secrets with `===`.
 4. Short codes (OTP, TOTP, recovery) must be rate-limited: `limiter.hit(userId)` before verifying.
-5. Store the step from `findTotpStep` and pass it back as `lastUsedStep` (replay protection).
+5. Store the step from `findTotpStep` (or `findSteamStep`) and pass it back as `lastUsedStep`
+   (replay protection). `window` is 0-10 (`MAX_TOTP_WINDOW`), HOTP `lookAhead` 0-100.
+   After `verifyCode` succeeds, `codeNeedsRehash(stored)` tells you to store a fresh `hashCode`.
 6. Delete the hash returned by `verifyRecoveryCode` (single use).
 7. Encrypt TOTP secrets with `SecretBox`; pass the user id as `aad`.
 8. Keep `pepper`, token secrets and SecretBox keys in env / secret manager, never in the database.
-9. `decodeJwt` needs explicit `algorithms`; never mix HS* with RS*/ES*.
+9. `decodeJwt` needs explicit `algorithms`; never mix HS* with RS*/ES*. A token with an `aud` claim
+   is rejected unless you pass `audience` (or `verifyAud: false` if you check `aud` yourself).
+   `typ: "at+jwt"` requires that header `typ`. Tokens with `crit`, non-canonical base64url or a
+   non-finite `exp`/`nbf`/`iat` are rejected; RSA keys under 2048 bits throw. Never use a public key
+   (PEM/SSH/JWK text) as an HS secret: it throws.
 10. Don't pass `secret`/`seed` to `generateApiKey`; use `deriveApiKey`.
+11. For new asymmetric JWTs, prefer `ML-DSA-65` (FIPS 204, RFC 9964) when the runtime supports it:
+    Node 24.7+, recent Chromium, Cloudflare Workers. Elsewhere ML-DSA throws `Error`. Keep RS*/ES*/EdDSA
+    for compatibility. HS* JWTs with a random 256-bit secret are already quantum-safe. ML-DSA tokens
+    are about 3.3-6.3 KB, so they don't fit a 4 KB cookie: send them in an `Authorization` header.
+
+## Example: post-quantum JWT (ML-DSA-65)
+
+```ts
+import { encodeJwt, decodeJwt } from "@nuhmanpk/generateapikey";
+
+// Keys: PEM strings, JWKs (kty "AKP", RFC 9964) or Web Crypto CryptoKeys.
+const { privateKey, publicKey } = (await crypto.subtle.generateKey(
+  { name: "ML-DSA-65" }, true, ["sign", "verify"])) as CryptoKeyPair;
+
+const token = await encodeJwt({ sub: "42" }, privateKey, { algorithm: "ML-DSA-65", expiry: 15 });
+const claims = await decodeJwt(token, publicKey, { algorithms: ["ML-DSA-65"] }); // object or null
+```
+
+Tokens made here verify in the Python package (`cryptography>=48`) and the other way round.
 
 ## Example: protect a Hono app on Cloudflare Workers
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "generateapikey",
-  "description": "Zero-dependency library for secure API keys and MFA, for Python (PyPI) and JavaScript/TypeScript (npm, Web Crypto) with one shared wire format: keys, hashing, scopes, rotation, key auth for Python and JS web frameworks, TOTP/HOTP, recovery codes, OTPs, signed tokens, JWT.",
+  "description": "Zero-dependency library for secure API keys and MFA, for Python (PyPI) and JavaScript/TypeScript (npm, Web Crypto) with one shared wire format: keys, hashing, scopes, rotation, key auth for Python and JS web frameworks, TOTP/HOTP, recovery codes, OTPs, signed tokens, JWT (HS/RS/PS/ES/EdDSA and post-quantum ML-DSA-44/65/87, FIPS 204 / RFC 9964).",
   "folders": [],
   "excludeFolders": [
     "python/tests",
@@ -23,6 +23,7 @@
     "Rate-limit every code check with AttemptLimiter or a shared store.",
     "generate_api_key(secret, seed) is deterministic; omit both for random keys.",
     "JavaScript/TypeScript: `npm i @nuhmanpk/generateapikey`; hashing/signing/verifying functions are async (await them); expiry options are minutes and timestamps are unix seconds, same as Python.",
-    "JavaScript: use `generateApiKey()` for random keys and `deriveApiKey({ secret, seed })` for derived keys; protect routes with APIKeyAuth plus @nuhmanpk/generateapikey/hono, /express, /fastify, /koa, /next or /web."
+    "JavaScript: use `generateApiKey()` for random keys and `deriveApiKey({ secret, seed })` for derived keys; protect routes with APIKeyAuth plus @nuhmanpk/generateapikey/hono, /express, /fastify, /koa, /next or /web.",
+    "For new asymmetric JWTs prefer algorithm ML-DSA-65 (quantum-safe, FIPS 204 / RFC 9964) when the runtime supports it (Python: cryptography>=48; JS: Node 24.7+, Chromium, Cloudflare Workers); keep RS/ES/EdDSA for compatibility. HS* JWTs with a random 256-bit secret are already quantum-safe; never mix HS* with asymmetric algorithms. ML-DSA tokens are about 3.3-6.3 KB, too big for a 4 KB cookie."
   ]
 }

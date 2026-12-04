@@ -12,11 +12,10 @@ token or JWT made in one language verifies in the other.
 
 [![npm](https://img.shields.io/npm/v/@nuhmanpk/generateapikey?label=npm)](https://www.npmjs.com/package/@nuhmanpk/generateapikey)
 [![PyPI](https://img.shields.io/pypi/v/generateapikey?label=pypi)](https://pypi.org/project/generateapikey/)
-[![JS tests](https://github.com/nuhmanpk/generate-api-key/actions/workflows/js.yml/badge.svg)](https://github.com/nuhmanpk/generate-api-key/actions/workflows/js.yml)
-[![Interop](https://github.com/nuhmanpk/generate-api-key/actions/workflows/interop.yml/badge.svg)](https://github.com/nuhmanpk/generate-api-key/actions/workflows/interop.yml)
-![tests](https://img.shields.io/badge/tests-325%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-411%20passing-brightgreen)
 ![runtime checks](https://img.shields.io/badge/runtime%20checks-1%2C444%20passing-brightgreen)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
+[![post-quantum](https://img.shields.io/badge/post--quantum-ML--DSA%20%28FIPS%20204%29-6f42c1)](https://github.com/nuhmanpk/generate-api-key#post-quantum-jwts-new-in-070)
 ![types](https://img.shields.io/badge/types-included-blue)
 [![license](https://img.shields.io/badge/license-MIT-blue)](https://github.com/nuhmanpk/generate-api-key/blob/main/LICENSE)
 
@@ -28,6 +27,22 @@ deno add npm:@nuhmanpk/generateapikey
 On npm the package is scoped (`@nuhmanpk/generateapikey`) because npm reserves names that look like
 existing packages. On PyPI it is `generateapikey`. Both are the same library at the same version.
 
+> **🛡️ New in 0.7.0: post-quantum JWTs.** `encodeJwt` now signs with **ML-DSA-44/65/87** (NIST FIPS 204, RFC 9964),
+> the quantum-safe replacement for RSA, ECDSA and Ed25519 JWT signatures. RSA, ECDSA and Ed25519 signatures can all be broken by a large enough quantum computer, and in
+> December 2026 eight large tech and AI companies [backed US guidance to move to NIST's
+> post-quantum algorithms "as soon as possible"](https://www.cbc.ca/news/world/us-ai-tech-cryptography-joint-warning-9.7446062), and the NSA told National Security Systems to speed up the move. RSA-2048 has **not** been publicly broken;
+> this release gives you the replacement before you need it.
+> HS256/384/512, key hashing, TOTP and encryption at rest are symmetric and already safe.
+
+```ts
+const token = await encodeJwt({ sub: "42" }, mlDsaPrivateKey, { algorithm: "ML-DSA-65" });
+const claims = await decodeJwt(token, mlDsaPublicKey, { algorithms: ["ML-DSA-65"] }); // Node 24.7+, Chromium, Workers
+```
+
+By the numbers (Apple M3, single thread, Node 24.11): `ML-DSA-65` signs 1,931 tokens/s and verifies 8,028/s,
+against 2,347 and 33,343 for `RS256`. Tokens are 4,538 characters (462 for `RS256`). Live interop with
+Python: 20/20 values verify in each direction.
+
 ## What's inside
 
 | | |
@@ -37,7 +52,7 @@ existing packages. On PyPI it is `generateapikey`. Both are the same library at 
 | **Access control** | scopes with wildcards (`read:*`, `*`), key rotation with a grace period, a key store |
 | **Framework auth** | `APIKeyAuth` plus adapters for **Hono, Express, Fastify, Koa, Next.js** and any fetch handler |
 | **MFA** | TOTP / HOTP (RFC 6238 / 4226), recovery codes, email/SMS codes, Steam Guard, otpauth and Google Authenticator migration URIs, QR codes |
-| **Tokens** | signed magic links bound to a purpose and session; JWT with HS, RS, PS, ES and EdDSA, plus JWKS |
+| **Tokens** | signed magic links bound to a purpose and session; JWT with HS, RS, PS, ES, EdDSA and post-quantum ML-DSA, plus JWKS |
 | **Secrets at rest** | `SecretBox`: AES-256-GCM with key rotation |
 | **Abuse protection** | an attempt limiter, in memory or Redis (shares counters with Python) |
 | **Leak detection** | regexes for secret scanners, `findKeys`, gitleaks rules |
@@ -60,13 +75,13 @@ as in Python.
 
 ## Runtimes
 
-| Runtime | Status | Checked in CI by |
+| Runtime | Status | Checked by |
 |---|---|---|
-| Node.js 22, 24 | ✅ | vitest: 325 tests |
-| Node.js 20 | ✅ | smoke run of the built package: 361 checks |
-| Bun | ✅ | smoke run: 361 checks |
-| Deno | ✅ | smoke run: 361 checks |
-| Cloudflare Workers (workerd) | ✅ | smoke run in Miniflare: 361 checks |
+| Node.js 22, 24 | ✅ | vitest: 411 tests (Node and Edge runs) |
+| Node.js 20 | ✅ | smoke run of the built package |
+| Bun | ✅ | smoke run of the built package |
+| Deno | ✅ | smoke run of the built package |
+| Cloudflare Workers (workerd) | ✅ | smoke run in Miniflare: 430 checks |
 | Vercel Edge Runtime | ✅ | vitest `edge-runtime` environment |
 | Browsers | ✅ | uses only `globalThis.crypto`, `TextEncoder` and `Uint8Array` |
 
@@ -205,15 +220,20 @@ await verifySignedToken(link, env.SECRET, { purpose: "login", context: sessionId
 const jwt = await encodeJwt({ sub: "42" }, env.JWT_SECRET, { issuer: "me", audience: "api" });
 await decodeJwt(jwt, env.JWT_SECRET, { algorithms: ["HS256"], issuer: "me", audience: "api" });
 
-// RS/PS/ES/EdDSA take a PEM (PKCS#8, SPKI, PKCS#1, SEC1), a JWK or a CryptoKey
+// RS/PS/ES/EdDSA and post-quantum ML-DSA-44/65/87 take a PEM (PKCS#8, SPKI, PKCS#1, SEC1), a JWK or a CryptoKey
 await decodeJwtJwks(token, await (await fetch(JWKS_URL)).json(), { algorithms: ["RS256"] });
 ```
 
+A token that carries an `aud` claim is rejected unless you pass `audience` (RFC 7519 §4.1.3), or
+`verifyAud: false` if you check it yourself. `typ: "at+jwt"` requires that header `typ`. Tokens with a
+`crit` header, non-canonical base64url or a non-finite `exp`/`nbf`/`iat` are rejected; RSA keys under
+2048 bits and public keys used as HS secrets throw.
+
 ## Cross-language compatibility
 
-Both packages implement [spec v1](https://github.com/nuhmanpk/generate-api-key/blob/main/spec/SPEC.md).
+Both packages implement [spec v3](https://github.com/nuhmanpk/generate-api-key/blob/main/spec/SPEC.md).
 The JS tests replay [`spec/vectors.json`](https://github.com/nuhmanpk/generate-api-key/blob/main/spec/vectors.json),
-which is generated from the Python implementation. On every change, CI also has each language make
+which is generated from the Python implementation. A live interop check also has each language make
 fresh values and the other verify them.
 
 ```python
@@ -233,7 +253,7 @@ await verifyApiKey(key, stored, PEPPER);     // true
 | `hashApiKey`, PBKDF2 code hashes, recovery-code and OTP hashes | byte-identical |
 | TOTP / HOTP / Steam codes, otpauth and migration URIs | byte-identical |
 | Signed tokens, HS JWTs, SecretBox ciphertexts (given the same random bytes) | byte-identical |
-| RS / PS / ES / EdDSA JWTs | verify across languages |
+| RS / PS / ES / EdDSA / ML-DSA JWTs | verify across languages |
 | Redis limiter keys and script | shared counters |
 
 The two APIs follow each language's conventions (`hash_api_key` in Python, `hashApiKey` in JS), but the
@@ -241,36 +261,59 @@ concepts and defaults are the same. There's a full [Python → JS name table](ht
 
 ## Tests
 
+Counts are vitest tests summed over the Node and Vercel Edge runs.
+
 | Suite | Tests | What it covers |
 |---|---:|---|
-| Cross-language vectors (Node + Edge) | 54 groups, thousands of cases | every format against Python's output |
-| Unit tests | 30 | randomness (chi-square bias tests), limits, errors, key store |
-| JWT with fresh keys | 14 | 10 algorithms × every key format, algorithm confusion, small-key rejection |
+| Cross-language vectors | 118 (thousands of cases) | every format against Python's output (spec v3) |
+| Hardening | 46 | `crit`, canonical base64url, non-finite numbers, `aud`/`iat`/`typ`, small RSA keys, JWK `use`/`alg`/`key_ops`, option validation |
+| Unit tests | 60 | randomness (chi-square bias tests), limits, errors, key store |
+| JWT with fresh keys | 38 | 13 algorithms (10 classical + ML-DSA-44/65/87) × every key format, algorithm confusion, small-key rejection |
+| Fast paths | 20 | sync SHA/HMAC, base64url, `pyDumps` and key sampling fuzzed against Web Crypto and the old code |
 | Framework adapters | 7 | real Hono, Express, Fastify, Koa and Next.js apps against one shared contract |
-| QR encoder | 61 | matrices identical to Python's `qrcode` |
-| Runtime smoke (Node 20, Bun, Deno, Workers) | 361 × 4 | the built package on each runtime |
-| Live interop (JS ⇄ Python) | 17 × 2 | fresh values made in one language, verified in the other |
+| QR encoder | 122 | matrices identical to Python's `qrcode` |
+| Runtime smoke | 430 per runtime | the built package (last run: Node 24.11.1 and Cloudflare workerd) |
+| Live interop (JS ⇄ Python) | 20 × 2 | fresh values made in one language, verified in the other |
 
-That's **325 vitest tests** (run on both Node and Vercel Edge), plus **1,444 smoke checks** across four
-runtimes and **34 interop checks**. The Python package has 340 tests of its own.
+That's **411 vitest tests**, plus **430 smoke checks** per runtime and **40 interop checks**. The
+Python package has 504 tests of its own.
 
 ## Performance
 
-Apple M-series, Node 24 (`node bench/bench.mjs`; Python numbers from `python benchmarks/bench.py`
-on the same machine):
+Apple M3, Node 24.11.1, single thread. Higher is better. Reproduce the first table with `node bench/bench.mjs`;
+the competitor numbers come from the same machine with each library's documented API.
 
-| Operation | JS (Node 24) | JS (Bun) | Python 3.11 |
+| Operation | ops/s |
+|---|---:|
+| `generateApiKey()` | 3.25 M |
+| `generateApiKey({ prefix, checksum })` | 1.54 M |
+| `verifyApiKey` (HMAC with pepper) | 495 k |
+| `deriveApiKey({ secret, seed })` | 210 k |
+| `verifyTotp` (window 1) | 201 k |
+| `hashOtp` (PBKDF2, 100k iterations, slow on purpose) | 108 |
+
+Against the most used JS libraries:
+
+| Operation | generateapikey | jose | jsonwebtoken |
 |---|---:|---:|---:|
-| `generateApiKey()` | **1.1 M ops/s** | **1.9 M ops/s** | 606 k ops/s |
-| `generateApiKey({ prefix, checksum })` | 742 k ops/s | 1.35 M ops/s | 405 k ops/s |
-| `verifyApiKey` (HMAC) | 99 k ops/s | 112 k ops/s | 320 k ops/s |
-| `verifyTotp` (window 1) | 37 k ops/s | 75 k ops/s | 78 k ops/s |
-| `hashOtp` (PBKDF2, 100k iterations, slow on purpose) | 106 ops/s | 152 ops/s | 101 ops/s |
+| HS256 sign | **218 k/s** | 41 k/s | 80 k/s |
+| HS256 verify | **235 k/s** | 47 k/s | 63 k/s |
+| RS256 verify (PEM string) | **33.5 k/s** | 19.0 k/s (import each call) / 35.9 k/s (key imported once) | 30.8 k/s |
+| ES256 sign (PEM string) | **30.0 k/s** | 12.5 k/s (import each call) / 26.4 k/s (imported once) | 20.7 k/s |
+| ML-DSA-65 sign / verify | 2.0 k / 8.0 k/s | 2.0 k / 8.7 k/s (imported once) | not supported |
 
-Key generation is about twice as fast as the Python package: random bytes come in batches, and
-rejection sampling uses a lookup table. Hashing and signing go through Web Crypto, which is native
-code but asynchronous, so each call costs a few microseconds of scheduling. That still leaves about
-100,000 key checks per second per core.
+Where others are faster, honestly:
+
+- **TOTP:** otpauth validates a code in 1.7 µs and generateapikey in 4.9 µs. generateapikey checks
+  every step in the window without stopping early and validates the input, so its timing doesn't
+  depend on which step matched.
+- **Random IDs:** nanoid makes a 21-character ID in 0.06 µs and generateapikey a 32-character key in
+  0.30 µs. nanoid uses a 64-character alphabet with a bit mask; generateapikey supports any
+  alphabet (base62, base58, …) with unbiased rejection sampling, prefixes and checksums.
+
+Version 0.7.0 is 2.8–6.0× faster than 0.6.0 on the hashing, TOTP, signed-token and JWT paths (see the
+[CHANGELOG](https://github.com/nuhmanpk/generate-api-key/blob/main/js/CHANGELOG.md)). Small HMAC and
+SHA inputs now run synchronously in JS instead of paying about 11 µs per Web Crypto call.
 
 ## Security
 

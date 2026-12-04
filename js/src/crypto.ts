@@ -35,7 +35,17 @@ const aadBytes = (aad: string | null | undefined): Uint8Array<ArrayBuffer> | und
   return buf(utf8(aad));
 };
 
-/** AES-256-GCM encryption with key rotation. Create with ``await SecretBox.create(key, oldKeys)``. */
+/**
+ * AES-256-GCM encryption with key rotation. Create with ``await SecretBox.create(key, oldKeys)``.
+ *
+ * Each {@link encrypt} draws a random 96-bit nonce, so NIST SP 800-38D (§8.3)
+ * caps one key at 2^32 encryptions, counted across every process and server
+ * that shares it. Past that, the chance of a repeated nonce (which breaks GCM's
+ * confidentiality and integrity for that key) goes over 2^-32. That is far
+ * beyond TOTP-secret volumes; if you encrypt at high volume, rotate long before:
+ * make a new key with {@link generateEncryptionKey}, create
+ * ``SecretBox.create(newKey, [oldKey])`` and re-encrypt stored values with {@link rotate}.
+ */
 export class SecretBox {
   private constructor(
     private readonly currentId: string,
@@ -65,6 +75,7 @@ export class SecretBox {
   /** Encrypt ``plaintext``; ``aad`` (e.g. user id) must match on decrypt. */
   async encrypt(plaintext: string, aad?: string | null): Promise<string> {
     if (typeof plaintext !== "string") throw new TypeError("plaintext must be a string.");
+    // Random nonce: safe up to 2^32 encryptions per key (NIST SP 800-38D §8.3).
     const nonce = randomBytes(12);
     const params: AesGcmParams = { name: "AES-GCM", iv: buf(nonce) };
     const ad = aadBytes(aad);

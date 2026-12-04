@@ -1,7 +1,7 @@
-# generateapikey wire-format specification, v1
+# generateapikey wire-format specification, v3
 
 This document is the contract between the Python package (`python/`, PyPI
-`generateapikey` ≥ 0.6.0) and the JavaScript package (`js/`, npm `@nuhmanpk/generateapikey`).
+`generateapikey` ≥ 0.7.0 for spec v3) and the JavaScript package (`js/`, npm `@nuhmanpk/generateapikey`).
 It describes what the Python code does today. **Python is normative**: where this
 text and the Python code disagree, the code wins and this text is the bug.
 
@@ -19,8 +19,9 @@ Compatibility levels used below:
 - **MUST match**: both implementations produce and accept byte-identical values.
 - **Verify-compatible**: values produced by one verify in the other, but the bytes
   of freshly generated values may differ (randomness, JSON formatting).
-- **Python-only (non-normative)**: a Python quirk that the JavaScript package does
-  not reproduce; no interoperable producer emits such values.
+- **Non-normative**: a quirk of one implementation that the other doesn't
+  reproduce; no interoperable producer emits such values. (v3 removed the
+  Python-only JWT leniencies that v2 listed in §10.)
 
 ---
 
@@ -171,9 +172,15 @@ hashed   = "pbkdf2-sha256$" ‖ iterations ‖ "$" ‖ b64url(salt) ‖ "$" ‖ 
 ```
 
 - New hashes: 16-byte random salt, 100,000 iterations.
-- Verify: split on `$`; exactly 4 parts, first `pbkdf2-sha256`; iterations is a
-  decimal integer in `[1000, 10_000_000]`; salt and dk decode as base64url
-  (padding optional); constant-time compare. Any malformed input → false.
+- Verify: split on `$`; exactly 4 parts, first `pbkdf2-sha256`; iterations must
+  match `^[1-9][0-9]{3,7}$` exactly (plain ASCII decimal: no sign, spaces, `_`,
+  leading zero, exponent, hex or non-ASCII digits; v3) and lie in
+  `[1000, 10_000_000]`; salt and dk decode as base64url (padding optional);
+  constant-time compare. Any malformed input → false.
+- `code_needs_rehash(hashed, iterations=100_000)` (v3): true when the stored
+  count differs from `iterations` (higher or lower), or when `hashed` is not a
+  well-formed hash by the rules above; never raises. Call it after a successful
+  verify and store a fresh `hash_code` when true.
 - Cloudflare Workers limits PBKDF2 to 100,000 iterations, so hashes with more
   iterations can't be verified there (the JS package throws a clear error).
 
@@ -219,8 +226,13 @@ hashed   = "pbkdf2-sha256$" ‖ iterations ‖ "$" ‖ b64url(salt) ‖ "$" ‖ 
   first matching `c + 1` (the next counter to store), or none.
 - **Steam Guard**: HMAC-SHA1 over `be64(floor(t / 30))`, dynamic truncation as
   HOTP, then 5 times `v, r = divmod(v, 26)` appending
-  `23456789BCDFGHJKMNPQRTVWXY[r]`. Verify: case-insensitive, 5 characters,
-  window ±1 step.
+  `23456789BCDFGHJKMNPQRTVWXY[r]`. Verify (`find_steam_step` /
+  `verify_steam_code`): case-insensitive, 5 characters, default window ±1 step;
+  step `k` is `floor((t + 30k) / 30)`; negative steps and steps
+  `≤ last_used_step` are skipped (v3); no early exit; return the last matching step.
+- **Option limits** (v3): `window` (TOTP and Steam) is an integer in `[0, 10]`
+  and `look_ahead` an integer in `[0, 100]`; anything else (negative, larger,
+  non-integer, boolean) is an **error**, raised before the code is looked at.
 
 ### 6.1 otpauth URIs — MUST match
 
@@ -287,12 +299,15 @@ msg     = ascii(body) ‖ 0x1f ‖ SHA-256(utf8(context))   with context (contex
 token   = body "." b64url(HMAC-SHA256(subkey(secret, "token"), msg))
 ```
 
-- `secret` must be ≥ 16 code points. Default purpose `"default"`, expiry 15 min
-  (`None` = no `exp`).
+- `secret` must be ≥ 16 code points and must not look like a public key (§10,
+  "Secrets"; v3). Default purpose `"default"`, expiry 15 min (`None` = no `exp`).
+  NaN and ±Infinity in `data` are an error (they aren't JSON; v3).
 - Verify: token is an ASCII string ≤ 8192 characters with exactly one `.`;
   constant-time **string** comparison of the signature; payload must decode to a
-  JSON object; `str(payload.p)` must equal purpose; `exp` (if present) must be a
-  number with `now < exp`. Returns `d` (or `{data, jti, exp}` with meta).
+  JSON object (`NaN`/`Infinity` literals are not JSON; v3); `str(payload.p)` must
+  equal purpose; `exp` (if present) must be a finite, non-boolean number with
+  `now < exp` (v3: a number that doesn't fit an IEEE-754 double, such as `1e400`
+  or a 400-digit integer, is not finite). Returns `d` (or `{data, jti, exp}` with meta).
 - JSON serialisation details (key order, `\u` escapes, `1.0` vs `1`) only affect
   the bytes of new tokens; verification signs the transmitted body, so tokens are
   verify-compatible either way. The JS package emits sorted keys and ASCII
@@ -302,41 +317,82 @@ token   = body "." b64url(HMAC-SHA256(subkey(secret, "token"), msg))
 
 ## 10. JWT (RFC 7519) — MUST match
 
-- Header: `{...headers, "alg": alg, "typ": "JWT"}` (caller headers first; `alg`
-  and `typ` always override). Payload: claims plus `iat = floor(now)` and
+- Header: `{...headers, "alg": alg, "typ": T}` (caller headers first; `alg`
+  always overrides). `T` is `headers.typ` when that is a string (v3, RFC 8725
+  §3.11 explicit typing, e.g. `"at+jwt"`), otherwise `"JWT"`. Payload: claims plus `iat = floor(now)` and
   `exp = floor(now + expiry×60)` (default 15 min), `iss`/`aud` when given — each
   only if not already in the claims. JSON: compact separators, insertion order,
   non-ASCII escaped. Segments are b64url.
 - HS256/384/512: HMAC over `ascii(header_b64 "." payload_b64)` keyed by
   `utf8(secret)` (≥ 16 code points).
+- **Secrets** (v3): an HS secret (and a §9 secret) whose text, after leading
+  whitespace (Python `str.isspace`) is removed, starts with `-----BEGIN`,
+  `ssh-rsa`, `ssh-ed25519`, `ecdsa-sha2-` or `{"kty"` is an **error** on sign
+  and verify: a public key is not a secret (algorithm confusion, CVE-2022-29217).
+- Encode: a `crit` entry in caller headers is an **error** (v3); NaN and
+  ±Infinity anywhere in the claims are an error (v3).
 - RS*: RSASSA-PKCS1-v1_5; PS*: RSASSA-PSS, MGF1 with the same hash, salt length =
-  hash length; RSA keys ≥ 2048 bits. ES256/384/512: ECDSA P-256/P-384/P-521 with
+  hash length; RSA keys ≥ 2048 bits **for signing and verifying** (v3: a smaller
+  key is an error on verify too, RFC 7518 §3.3). ES256/384/512: ECDSA P-256/P-384/P-521 with
   SHA-256/384/512, signature is raw `r ‖ s`, each left-padded to 32/48/66 bytes.
-  EdDSA: Ed25519.
+  EdDSA: Ed25519. ML-DSA-44/65/87: FIPS 204 ML-DSA (post-quantum, RFC 9964), pure
+  mode with the **empty context string**; signature is the raw FIPS 204 encoding
+  (2420 / 3309 / 4627 bytes). ML-DSA signing is randomized, so only verification
+  is byte-level testable (vectors are verify-only).
 - Keys: private keys as PEM PKCS#8, PKCS#1 (`RSA PRIVATE KEY`) or SEC1 (`EC
   PRIVATE KEY`); public keys as PEM SPKI or PKCS#1 (`RSA PUBLIC KEY`); a private
-  key may be passed to verify. A key of the wrong type or curve is an **error**,
-  not a failed verification.
-- Decode: `algorithms` is pinned by the caller (default `["HS256"]`), non-empty,
-  drawn from the known set, and can't mix HS and asymmetric algorithms (error).
-  Token: ASCII, ≤ 8192 chars, exactly two `.`. Header and payload must be JSON
-  objects; header `alg` must be a string in `algorithms`. Then: signature;
-  `exp` required unless `require_exp=False`, must be a non-boolean number with
-  `now < exp + leeway`; `nbf` (if present) a non-boolean number with
-  `now ≥ nbf − leeway`; `iss` must equal `issuer` when given; `aud` must equal
-  `audience` or be a list containing it. Returns the claims.
+  key may be passed to verify. ML-DSA keys are PEM PKCS#8 (seed form, as
+  `cryptography` writes them) and SPKI with OIDs 2.16.840.1.101.3.4.3.17/18/19.
+  With **one** pinned algorithm, a key of the wrong type, curve or ML-DSA
+  parameter set is an **error**, not a failed verification. With **several**
+  pinned algorithms the token's header picks one, so a key that doesn't fit the
+  header's algorithm makes the token invalid (null; v3). A key that can't be
+  parsed, or an RSA key under 2048 bits, is an error either way.
+- Decode options (checked first, whatever the token; errors): `algorithms` is
+  pinned by the caller (default `["HS256"]`), non-empty, drawn from the known
+  set, and can't mix HS and asymmetric algorithms. v3: `leeway` must be a
+  finite, non-boolean number ≥ 0 (seconds); `audience` together with
+  `verify_aud=False` is an error; `typ`, when given, must be a non-empty string.
+- Decode, in order (any failure → null, never an exception):
+  1. Token: ASCII, ≤ 16384 chars (v2; was 8192), exactly two `.`.
+  2. Every segment must be **canonical** unpadded base64url (v3; RFC 7515 §2):
+     only `A–Z a–z 0–9 - _`, no `=`, length mod 4 ≠ 1, and the unused low bits of
+     the last character are zero. So each token has exactly one accepted spelling.
+  3. Header and claims JSON are decoded as strict UTF-8 (v3, RFC 7515 §2,
+     RFC 7519 §7.2: UTF-16/UTF-32 segments are rejected; one leading UTF-8 BOM
+     is ignored).
+     Header: a JSON object (RFC 8259: `NaN`/`Infinity` literals are rejected,
+     v3) with **no `crit` member** (v3, RFC 7515 §4.1.11: no extensions are
+     understood; `crit: []` and `crit: null` are rejected too); `alg` a string
+     in `algorithms`; with the `typ` option (v3, RFC 8725 §3.11), header `typ`
+     must be a string equal to it after lower-casing both and removing a leading
+     `application/`.
+  4. Signature, over the literal segments. Claims JSON is parsed only after it
+     verifies.
+  5. Claims: a JSON object. A time claim is *finite* when it is a non-boolean
+     number that fits an IEEE-754 double (v3: `1e400` or a 400-digit integer is
+     not). `exp` required unless `require_exp=False`, must be finite with
+     `now − leeway < exp`; `nbf` (if present and not null) finite with
+     `now + leeway ≥ nbf`; `iat` (if present and not null) finite (v3; a future
+     `iat` is accepted); `iss` must equal `issuer` when given.
+  6. Audience: with `audience`, `aud` must equal it or be a list containing it.
+     Without `audience` (v3, RFC 7519 §4.1.3) a token whose `aud` is present
+     and not null (including `""` and `[]`) is rejected, unless
+     `verify_aud=False`, which skips the audience check entirely.
+  Returns the claims.
 - `alg: none` is never produced or accepted.
-- JWKS: the header `kid` selects keys (all keys when there is no `kid`); RSA, EC
-  (P-256/384/521) and OKP/Ed25519 JWKs; first key that verifies wins; none → null.
-- **Python-only (non-normative):** Python's base64url decoder ignores characters
-  outside the alphabet and accepts `+`/`/`, so some malformed signature
-  encodings still verify in Python. JavaScript decodes strictly. When a JWKS has
-  no `kid` match and contains a key of a different type than the algorithm,
-  Python raises `ValueError`; JavaScript skips such keys and returns null (or the
-  claims, if another key verifies). Likewise, when `algorithms` lists several
-  asymmetric algorithms and the token's header picks one the key doesn't fit,
-  Python raises `ValueError` while JavaScript returns null (the header is
-  attacker-controlled). With a single pinned algorithm both raise.
+- JWKS: options are validated as for decode, `algorithms` must be a non-empty
+  list of asymmetric algorithms (default `["RS256"]`), and the token passes steps
+  1–3 before any key is tried. The header `kid` selects keys (all keys when there
+  is no `kid`). A JWK is **skipped** (v3, RFC 7517 §4.2–4.4) when its type or
+  curve doesn't fit the header's algorithm (RSA for RS/PS, EC with the matching
+  P-256/384/521 curve for ES, OKP/Ed25519 for EdDSA, AKP for ML-DSA — RFC 9964:
+  its `alg` names the parameter set and `pub` is the raw public key), when it has
+  a `use` other than `"sig"` (including null), when it has an `alg` other than
+  the header's (`"Ed25519"` counts as `"EdDSA"`, RFC 9864), when it has a
+  non-null `key_ops` that isn't a list containing `"verify"`, when it is an RSA
+  key under 2048 bits, or when it can't be converted. The first remaining key
+  that verifies wins; none → null. JWKS decoding never raises for a key problem.
 
 ---
 
@@ -388,6 +444,26 @@ No `aad` and an empty `aad` are equivalent. Decrypt picks the key by `key_id`
 
 ## 13. Versioning
 
-This is spec **v1** (`vectors.json` → `spec_version: 1`). Any change to a
+This is spec **v3** (`vectors.json` → `spec_version: 3`). Any change to a
 MUST-match rule bumps the version, regenerates the vectors, and lands in both
 packages together with CHANGELOG entries.
+
+- **v3** (0.7.0) hardens verification; no produced value changes, but some
+  values v2 accepted are now rejected, and some calls now raise:
+  - JWT: canonical base64url only (§10 step 2); `crit` headers rejected and
+    refused on encode; non-finite `exp`/`nbf`/`iat` rejected and NaN/Infinity
+    never emitted; `aud` without a configured audience rejected (new
+    `verify_aud` opt-out); new `typ` option, and a string `headers.typ` is kept on encode; UTF-8-only segments; `leeway` validated; RSA keys under
+    2048 bits refused on verify; a key that doesn't fit a header-picked
+    algorithm (several pinned) or a JWKS key of another type is skipped instead
+    of raising; JWK `use`/`alg`/`key_ops` honoured; PEM/SSH/JWK text refused as
+    an HS secret (§9 too). The v2 "Python-only" leniencies are gone: both
+    languages now behave identically.
+  - Signed tokens (§9): non-finite `exp` rejected; key-like secrets refused.
+  - Code hashes (§5): strict iteration-count parsing; `code_needs_rehash`.
+  - TOTP/HOTP/Steam (§6): `window` ≤ 10 and `look_ahead` ≤ 100 (errors
+    otherwise); Steam verification skips negative steps and supports
+    `last_used_step`.
+- **v2** adds the ML-DSA JWT algorithms and AKP JWKs (`jwt_mldsa` vectors) and
+  raises the JWT length limit to 16384 characters; every v1 value is still
+  valid in v2.

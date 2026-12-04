@@ -70,7 +70,7 @@ def sections() -> list[tuple[str, list[tuple[str, float]]]]:
 
         p = pyotp.TOTP(secret)
         mfa.append(("pyotp `TOTP.verify`", t(lambda: p.verify(code, valid_window=1))))
-        mfa.append(("pyotp `provisioning_uri`", t(lambda: p.provisioning_uri("a@b.c", "App"))))
+        mfa.append(("pyotp `provisioning_uri`", t(lambda: p.provisioning_uri(name="a@b.c", issuer_name="App"))))
     except ImportError:
         pass
     out.append(("TOTP", mfa))

@@ -133,6 +133,9 @@ def test_verify_code_rejects_tampered_or_absurd_records():
     assert not verify_code("123456", f"pbkdf2-sha256$999999999${salt}${digest}")
     assert not verify_code("123456", f"pbkdf2-sha256$x${salt}${digest}")
     assert not verify_code("123456", "sha256$" + hashlib.sha256(b"123456").hexdigest())
+    # S10: the count is parsed strictly; int() alone accepted all of these.
+    for loose in (" 100000", "100000 ", "+100000", "1_0000_0", "0100000", "100000\n", "１００００"):
+        assert not verify_code("123456", f"pbkdf2-sha256${loose}${salt}${digest}"), loose
 
 
 def test_otp_with_pepper():

@@ -11,7 +11,11 @@ generateapikey/
   __init__.py     generate_api_key, ApiKey, batch/async, legacy generateApiKey(), re-exports
   utils.py        charsets, unbiased rejection sampling, derivation, checksum, hashing
   mfa.py          TOTP/HOTP, recovery codes, OTP, AttemptLimiter
-  tokens.py       signed expiring tokens
+  tokens.py       signed expiring tokens, JWT (HS*; asymmetric algorithms via _jwt_asym.py)
+  _jwt_asym.py    RS/PS/ES/EdDSA and ML-DSA-44/65/87 (FIPS 204, JOSE per RFC 9964)  [crypto extra]
+                  imports `cryptography` lazily; ML-DSA imports cryptography...asymmetric.mldsa only
+                  when used (needs cryptography>=48, else ImportError). Parsed PEM keys are cached
+                  (_load_private/_load_public, functools.lru_cache(maxsize=64))
   qr.py           QR output (optional `qrcode` extra, imported lazily)
   crypto.py       SecretBox (AES-GCM) for secrets at rest  [crypto extra]
   limiters.py     Redis attempt limiters (atomic Lua)       [redis extra]
@@ -44,5 +48,6 @@ python -m build && twine check dist/*
 - **Version lives in two places:** `pyproject.toml` and `generateapikey/__init__.py`. A test enforces that they match. Don't switch to `attr:` dynamic versioning: on case-insensitive filesystems setuptools resolves it to the `generateApiKey.py` alias.
 - **When adding a public function:** add it to `__all__`, give it a typed signature and docstring, write tests, and update README.md, `generateapikey/llms-full.txt` and CHANGELOG.md.
 - **Framework adapters stay thin.** All auth logic lives in `integrations/__init__.py` so every framework behaves the same. Adapters only map request -> `extract`/`authenticate` and `AuthError` -> response. Test each adapter against the real framework (`pytest.importorskip`).
+- **Don't remove the PEM key cache** in `_jwt_asym.py`. Loading an RSA-2048 PEM costs ~47 ms because `cryptography` re-validates the key; without the cache RS256 signing drops from 1,344/s to 22/s (Apple M3, Python 3.11, cryptography 51).
 - **MFA code must match the RFCs.** Keep the RFC 4226/6238 test vectors in `tests/test_mfa.py` passing.
 - Supported Python is 3.9+. Use `from __future__ import annotations` and `typing.Optional`/`Union` rather than runtime `X | Y`.

@@ -1,6 +1,7 @@
 /** Thin, cached wrapper over ``globalThis.crypto`` (Web Crypto). */
 
 import { toHex } from "./bytes.js";
+import { JsHmac, SHA1, SHA256, type ShaAlgo, sha } from "./sha.js";
 
 export type Hash = "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512";
 
@@ -47,7 +48,8 @@ export function _setRandomSource(fn: ((n: number) => Uint8Array) | null): void {
 
 /** ``n`` cryptographically secure random bytes. */
 export function randomBytes(n: number): Uint8Array {
-  if (override) return override(n);
+  // Copied, so callers may wipe the result without touching the test's buffer.
+  if (override) return override(n).slice();
   if (n > POOL_SIZE / 4) {
     const out = new Uint8Array(n);
     for (let i = 0; i < n; i += 65536) webcrypto().getRandomValues(out.subarray(i, Math.min(n, i + 65536)));
@@ -70,9 +72,22 @@ export function randomBytes(n: number): Uint8Array {
 // ---------------------------------------------------------------------------
 
 const KEY_CACHE_MAX = 64;
-const keyCache = new Map<string, Promise<CryptoKey>>();
+const keyCache = new Map<string, Promise<MacKey>>();
 
-function importHmac(key: Uint8Array, hash: Hash): Promise<CryptoKey> {
+/** HMAC key: a Web Crypto key (SHA-384/512) or precomputed JS state (SHA-1/SHA-256, see sha.ts). */
+export type MacKey = CryptoKey | JsHmac;
+const JS: Partial<Record<Hash, ShaAlgo>> = { "SHA-1": SHA1, "SHA-256": SHA256 };
+/**
+ * Inputs up to this many bytes are hashed in JS (sha.ts): Web Crypto's async
+ * overhead (~10 us) is larger than the JS hash there. Above it, native code wins
+ * and runs off the event loop, so a large attacker-supplied input never costs
+ * more than ~8 us of main-thread CPU.
+ */
+export const JS_MAX = 1024;
+
+function importHmac(key: Uint8Array, hash: Hash): Promise<MacKey> {
+  const algo = JS[hash];
+  if (algo) return Promise.resolve(new JsHmac(algo, key));
   return subtle().importKey("raw", buf(key), { name: "HMAC", hash }, false, ["sign"]);
 }
 
@@ -80,7 +95,7 @@ function importHmac(key: Uint8Array, hash: Hash): Promise<CryptoKey> {
  * Imported HMAC key. ``cache`` is only for server secrets (peppers, signing
  * secrets) that are reused on every request; user secrets (TOTP) are never cached.
  */
-export function hmacKey(key: Uint8Array, hash: Hash, cache = false): Promise<CryptoKey> {
+export function hmacKey(key: Uint8Array, hash: Hash, cache = false): Promise<MacKey> {
   if (!cache) return importHmac(key, hash);
   const id = hash + ":" + toHex(key);
   let k = keyCache.get(id);
@@ -96,12 +111,33 @@ export function hmacKey(key: Uint8Array, hash: Hash, cache = false): Promise<Cry
   return k;
 }
 
-export async function hmac(key: Uint8Array | CryptoKey, data: Uint8Array, hash: Hash = "SHA-256", cache = false): Promise<Uint8Array> {
-  const k = key instanceof Uint8Array ? await hmacKey(key, hash, cache) : key;
+async function macWith(k: MacKey, data: Uint8Array): Promise<Uint8Array> {
+  if (k instanceof JsHmac) {
+    if (data.length <= JS_MAX) return k.sign(data);
+    k.big ??= subtle().importKey("raw", buf(k.raw), { name: "HMAC", hash: k.algo === SHA1 ? "SHA-1" : "SHA-256" }, false, ["sign"]);
+    return new Uint8Array(await subtle().sign("HMAC", await k.big, buf(data)));
+  }
   return new Uint8Array(await subtle().sign("HMAC", k, buf(data)));
 }
 
+/**
+ * HMAC of ``data``. A raw ``key`` is imported (and cached when ``cache``);
+ * an uncached JS key is wiped after use.
+ */
+export async function hmac(key: Uint8Array | MacKey, data: Uint8Array, hash: Hash = "SHA-256", cache = false): Promise<Uint8Array> {
+  if (!(key instanceof Uint8Array)) return macWith(key, data);
+  const k = await hmacKey(key, hash, cache);
+  if (cache) return macWith(k, data);
+  try {
+    return await macWith(k, data);
+  } finally {
+    if (k instanceof JsHmac) k.destroy();
+  }
+}
+
 export async function digest(hash: Hash, data: Uint8Array): Promise<Uint8Array> {
+  const algo = JS[hash];
+  if (algo && data.length <= JS_MAX) return sha(algo, data);
   return new Uint8Array(await subtle().digest(hash, buf(data)));
 }
 

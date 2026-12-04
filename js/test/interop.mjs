@@ -9,8 +9,11 @@ import * as g from "../dist/index.js";
 const PEPPER = "interop-pepper";
 const SECRET = "interop-signing-secret-0123456789";
 const subtle = globalThis.crypto.subtle;
-const ALGS = { RS256: "rsa", PS384: "rsa", ES256: "p256", ES384: "p384", ES512: "p521", EdDSA: "ed25519" };
+const ALGS = { RS256: "rsa", PS384: "rsa", ES256: "p256", ES384: "p384", ES512: "p521", EdDSA: "ed25519", "ML-DSA-44": "mldsa44", "ML-DSA-65": "mldsa65", "ML-DSA-87": "mldsa87" };
 const GEN = {
+  mldsa44: { name: "ML-DSA-44" },
+  mldsa65: { name: "ML-DSA-65" },
+  mldsa87: { name: "ML-DSA-87" },
   rsa: { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
   p256: { name: "ECDSA", namedCurve: "P-256" },
   p384: { name: "ECDSA", namedCurve: "P-384" },

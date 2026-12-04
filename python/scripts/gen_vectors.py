@@ -1,7 +1,7 @@
 """Generate spec/vectors.json from the real Python implementation.
 
     cd python && python scripts/gen_vectors.py          # rewrite ../spec/vectors.json
-    cd python && python scripts/gen_vectors.py --check  # exit 1 if the file is stale (CI)
+    cd python && python scripts/gen_vectors.py --check  # exit 1 if the file is stale
 
 The output is deterministic: randomness (salts, nonces, jti, batch ids) and the
 clock are pinned with monkeypatches, so every vector is reproducible. Only
@@ -40,7 +40,7 @@ from generateapikey import mfa, scanning, scopes, tokens, utils  # noqa: E402
 
 SPEC_DIR = PY_ROOT.parent / "spec"
 OUT = SPEC_DIR / "vectors.json"
-SPEC_VERSION = 1
+SPEC_VERSION = 3
 
 #: The pinned clock for every time-dependent vector.
 NOW = 1_700_000_000
@@ -308,9 +308,26 @@ def code_hashes() -> dict[str, Any]:
         # Padded and standard-alphabet salts (Python's decoder is lenient here).
         {"code": "123456", "hashed": "$".join([parts[0], parts[1], parts[2] + "==", parts[3]]), "pepper": None},
     ]
+    # v3: the iteration count is a plain decimal, [1-9][0-9]{3,7}, in 1,000..10,000,000.
+    for field in [" 1000", "1000 ", "+1000", "1_000", "01000", "1000\n", "1e3", "0x3e8", "1000.0", "١٠٠٠", "１０００"]:
+        verify.append({"code": "123456", "hashed": "$".join([parts[0], field, parts[2], parts[3]]), "pepper": None})
     for v in verify:
         v.update(outcome(lambda v=v: utils.verify_code(v["code"], v["hashed"], v["pepper"])))
-    return {"hash": hashed, "verify": verify}
+    needs_rehash = []
+    for h, target in [
+        (base, 1_000),
+        (base, 100_000),
+        (hashed[0]["hashed"], 100_000),
+        (hashed[0]["hashed"], 200_000),
+        (hashed[0]["hashed"], 10_000),
+        ("$".join([parts[0], "01000", parts[2], parts[3]]), 1_000),
+        ("$".join([parts[0], "999", parts[2], parts[3]]), 1_000),
+        (base.replace("pbkdf2-sha256", "pbkdf2-sha1"), 1_000),
+        (base + "$x", 1_000),
+        ("", 1_000),
+    ]:
+        needs_rehash.append({"hashed": h, "iterations": target, "result": utils.code_needs_rehash(h, target)})
+    return {"hash": hashed, "verify": verify, "needs_rehash": needs_rehash}
 
 
 def recovery_codes() -> dict[str, Any]:
@@ -868,6 +885,12 @@ def signed_tokens() -> dict[str, Any]:
         '{"p":"default","exp":"soon"}',
         '{"p":"default","exp":true}',
         f'{{"p":"default","exp":{NOW}.5}}',
+        # v3: a non-finite exp is never "not yet expired".
+        '{"p":"default","exp":NaN}',
+        '{"p":"default","exp":Infinity}',
+        '{"p":"default","exp":1e400}',
+        '{"p":"default","exp":1' + "0" * 400 + "}",
+        '{"p":"default","exp":1' + "0" * 300 + "}",
     ]:
         b = tokens._b64e(payload.encode())
         tok = f"{b}.{tokens._sign(TOKEN_SECRET, b)}"
@@ -893,6 +916,17 @@ def signed_tokens() -> dict[str, Any]:
             "expiry": -5,
             **outcome(lambda: tokens.generate_signed_token(TOKEN_SECRET, expiry=-5)),
         },
+        # v3: a public key is not a secret (PEM / SSH / JWK text is refused).
+        *(
+            {"secret": sec, **outcome(lambda sec=sec: tokens.generate_signed_token(sec))}
+            for sec in (
+                "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----",
+                "\n\t -----BEGIN RSA PUBLIC KEY-----",
+                "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ",
+                '{"kty":"RSA","n":"AQAB","e":"AQAB"}',
+                "not -----BEGIN but long enough",
+            )
+        ),
     ]
     for e in errors:
         e.pop("result", None)
@@ -913,6 +947,8 @@ def jwt_hs() -> dict[str, Any]:
         ({"sub": "42", "iss": "preset"}, {"issuer": "ignored"}),
         ({"sub": "42"}, {"headers": {"kid": "k1", "alg": "none", "typ": "x"}}),
         ({"name": "José ✓", "roles": ["a", "b"], "n": 1.5}, {"expiry": 0.5}),
+        # v3: a string typ in headers is kept (RFC 8725 §3.11 explicit typing).
+        ({"sub": "42"}, {"headers": {"typ": "at+jwt", "kid": "k1"}}),
     ]:
         with frozen():
             tok = tokens.encode_jwt(claims, JWT_SECRET, **kw)
@@ -957,6 +993,74 @@ def jwt_hs() -> dict[str, Any]:
         (hs({"alg": "HS384"}, {"exp": NOW + 60}, "HS384"), {"algorithms": ["HS384"]}, NOW),
         (hs({"alg": "HS256"}, {"exp": NOW + 60, "iss": 1}), {"issuer": "1"}, NOW),
         (tokens._b64e(b"[1]") + "." + b + "." + s, {}, NOW),
+        # v3: only canonical, unpadded base64url (RFC 7515 §2); one valid spelling per token.
+        (f"{h}.{b}.{s}=", {}, NOW),
+        (f"{h}.{b}.{s[:5]}!!{s[5:]}", {}, NOW),
+        (
+            f"{h}.{b}.{s.replace('-', '+').replace('_', '/')}" if ("-" in s or "_" in s) else f"{h}.{b}.+{s[1:]}",
+            {},
+            NOW,
+        ),
+        (f"{h}.{b}.{_noncanonical_last(s)}", {}, NOW),
+        (f"{h}.{b}.{s}A", {}, NOW),
+        (f"{h}=.{b}.{s}", {}, NOW),
+        (f"{h}.{b}=.{s}", {}, NOW),
+        (_resign(_noncanonical_last(_hh({"alg": "HS256", "x": 12})) + "." + _bb({"exp": NOW + 60})), {}, NOW),
+        (_resign(_hh({"alg": "HS256"}) + "." + _noncanonical_last(_bb({"exp": NOW + 60, "a": 12}))), {}, NOW),
+        # v3: crit (RFC 7515 §4.1.11) - no extensions are implemented, so any crit is rejected.
+        (hs({"alg": "HS256", "crit": ["x"], "x": 1}, {"exp": NOW + 60}), {}, NOW),
+        (hs({"alg": "HS256", "crit": []}, {"exp": NOW + 60}), {}, NOW),
+        (hs({"alg": "HS256", "crit": None}, {"exp": NOW + 60}), {}, NOW),
+        # v3: exp/nbf/iat must be finite numbers; NaN/Infinity aren't JSON at all.
+        (_raw_claims('{"exp":NaN}'), {}, NOW),
+        (_raw_claims('{"exp":Infinity}'), {}, NOW),
+        (_raw_claims('{"exp":1e400}'), {}, NOW),
+        (_raw_claims('{"exp":1' + "0" * 400 + "}"), {}, NOW),
+        (_raw_claims('{"exp":1' + "0" * 300 + "}"), {}, NOW),
+        (_raw_claims(f'{{"exp":{NOW + 60},"nbf":-Infinity}}'), {}, NOW),
+        (_raw_claims(f'{{"exp":{NOW + 60},"other":NaN}}'), {}, NOW),
+        (_raw_claims(f'{{"exp":{NOW + 60},"iat":1e400}}'), {}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60, "iat": "x"}), {}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60, "iat": True}), {}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60, "iat": None}), {}, NOW),
+        # A future iat is accepted: rejecting it only causes clock-skew false rejects.
+        (hs({"alg": "HS256"}, {"exp": NOW + 60, "iat": NOW + 10**6}), {}, NOW),
+        # v3: a token with an aud is rejected unless the verifier names its audience (RFC 7519 §4.1.3).
+        (gen[4]["token"], {}, NOW),
+        (gen[4]["token"], {"issuer": "me"}, NOW),
+        (gen[4]["token"], {"verify_aud": False}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60, "aud": ["a", "b"]}), {}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60, "aud": []}), {}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60, "aud": None}), {}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60, "aud": ""}), {}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60}), {"audience": "x"}, NOW),
+        # v3: typ option (RFC 8725 §3.11): case-insensitive, "application/" prefix optional.
+        (t, {"typ": "JWT"}, NOW),
+        (t, {"typ": "application/jwt"}, NOW),
+        (t, {"typ": "at+jwt"}, NOW),
+        (hs({"alg": "HS256", "typ": "application/AT+JWT"}, {"exp": NOW + 60}), {"typ": "at+jwt"}, NOW),
+        (hs({"alg": "HS256", "typ": "at+jwt"}, {"exp": NOW + 60}), {"typ": "application/at+jwt"}, NOW),
+        (hs({"alg": "HS256"}, {"exp": NOW + 60}), {"typ": "JWT"}, NOW),
+        (hs({"alg": "HS256", "typ": 1}, {"exp": NOW + 60}), {"typ": "JWT"}, NOW),
+        (hs({"alg": "HS256", "typ": "at+jwt"}, {"exp": NOW + 60}), {}, NOW),
+        (gen[8]["token"], {"typ": "at+jwt"}, NOW),
+        (gen[8]["token"], {"typ": "JWT"}, NOW),
+        # v3: segments must be UTF-8 (RFC 7515 §2, RFC 7519 §7.2); one leading UTF-8 BOM is ignored.
+        (_resign(tokens._b64e(json.dumps({"alg": "HS256"}).encode("utf-16")) + "." + _bb({"exp": NOW + 60})), {}, NOW),
+        (
+            _resign(_hh({"alg": "HS256"}) + "." + tokens._b64e(json.dumps({"exp": NOW + 60}).encode("utf-16-le"))),
+            {},
+            NOW,
+        ),
+        (_resign(_hh({"alg": "HS256"}) + "." + tokens._b64e(json.dumps({"exp": NOW + 60}).encode("utf-32"))), {}, NOW),
+        (
+            _resign(_hh({"alg": "HS256"}) + "." + tokens._b64e(json.dumps({"exp": NOW + 60}).encode("utf-8-sig"))),
+            {},
+            NOW,
+        ),
+        # Leeway is seconds and may be fractional; exp is compared as now - leeway >= exp.
+        (t, {"leeway": 0.5}, NOW + 900.25),
+        (t, {"leeway": 0.5}, NOW + 900.5),
     ]
     decode = []
     for tok, opts, now in cases:
@@ -969,13 +1073,7 @@ def jwt_hs() -> dict[str, Any]:
     with frozen():
         wrong = tokens.decode_jwt(t, JWT_SECRET + "x")
     decode.append({"token": t, "secret": JWT_SECRET + "x", "options": {}, "now": NOW, "result": wrong})
-    # Python-only leniency (non-normative): its base64 decoder skips junk and accepts +/.
-    lenient = [
-        {
-            "token": f"{h}.{b}.{s[:5]}!!{s[5:]}",
-            "python_result_is_valid": tokens.decode_jwt(f"{h}.{b}.{s[:5]}!!{s[5:]}", JWT_SECRET) is not None,
-        },
-    ]
+    pem_secret = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA" + "A" * 43 + "=\n-----END PUBLIC KEY-----\n"
     errors = [
         {
             "fn": "encode_jwt",
@@ -1001,7 +1099,65 @@ def jwt_hs() -> dict[str, Any]:
     ]
     for e in errors:
         e.pop("result", None)
-    return {"encode": gen, "decode": decode, "python_lenient_non_normative": lenient, "errors": errors}
+    # v3: programmer errors raise whatever the token (run generically by both suites).
+    cases_v3: list[tuple[str, str, dict[str, Any]]] = [
+        ("encode_jwt", JWT_SECRET, {"headers": {"crit": ["exp"]}}),
+        ("encode_jwt", JWT_SECRET, {"headers": {"crit": []}}),
+        ("encode_jwt", pem_secret, {}),
+        ("encode_jwt", "  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA", {}),
+        ("encode_jwt", '{"kty":"oct","k":"AAAAAAAAAAAAAAAAAAAA"}', {}),
+        ("decode_jwt", pem_secret, {}),
+        ("decode_jwt", "ecdsa-sha2-nistp256 AAAAE2VjZHNh", {}),
+        ("decode_jwt", JWT_SECRET, {"leeway": -1}),
+        ("decode_jwt", JWT_SECRET, {"leeway": "5"}),
+        ("decode_jwt", JWT_SECRET, {"leeway": True}),
+        ("decode_jwt", JWT_SECRET, {"audience": "you", "verify_aud": False}),
+        ("decode_jwt", JWT_SECRET, {"typ": ""}),
+        ("decode_jwt", JWT_SECRET, {"typ": 1}),
+        # Fine: a key-looking string that isn't at the start, and a zero leeway.
+        ("encode_jwt", "my secret -----BEGIN-----", {}),
+        ("decode_jwt", JWT_SECRET, {"leeway": 0}),
+    ]
+    for fn, secret, opts in cases_v3:
+        if fn == "encode_jwt":
+            with frozen():
+                r = outcome(lambda secret=secret, opts=opts: tokens.encode_jwt({"sub": "42"}, secret, **opts))
+        else:
+            with frozen():
+                r = outcome(lambda secret=secret, opts=opts: tokens.decode_jwt(t, secret, **opts))
+        errors.append({"fn": fn, "token": t, "secret": secret, "options": opts, "now": NOW, **r})
+    return {"encode": gen, "decode": decode, "errors": errors}
+
+
+def _hh(header: dict[str, Any]) -> str:
+    return tokens._b64e(json.dumps(header, separators=(",", ":")).encode())
+
+
+def _bb(claims: dict[str, Any]) -> str:
+    return tokens._b64e(json.dumps(claims, separators=(",", ":")).encode())
+
+
+def _raw(text: str) -> str:
+    """base64url of literal (possibly non-JSON) text, e.g. a NaN another issuer might emit."""
+    return tokens._b64e(text.encode())
+
+
+def _raw_claims(text: str) -> str:
+    """HS256 token whose claims segment is ``text`` verbatim."""
+    return _resign(_hh({"alg": "HS256"}) + "." + _raw(text))
+
+
+def _resign(signing_input: str) -> str:
+    """HS256-sign the literal segments, so only the rule under test can reject the token."""
+    return f"{signing_input}.{tokens._b64e(tokens._jwt_sig(JWT_SECRET, signing_input.encode(), 'HS256'))}"
+
+
+def _noncanonical_last(seg: str) -> str:
+    """Same bytes under a lenient decoder: set unused low bits of the last character."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    rem = len(seg) % 4
+    assert rem in (2, 3), "segment has no unused bits"
+    return seg[:-1] + alphabet[alphabet.index(seg[-1]) | (0x0F if rem == 2 else 0x03)]
 
 
 # ---------------------------------------------------------------------------
@@ -1124,13 +1280,40 @@ def _set_still_valid(prev: dict[str, Any]) -> bool:
         return False
 
 
+def _mismatch_cases(keys: dict[str, Any], sign: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """v3 (S4) decode_jwt cases where the header picks an algorithm the key may not fit."""
+    rs = next(s["token"] for s in sign if s["alg"] == "RS256")
+    verify: list[dict[str, Any]] = []
+    # v3 (S4): with several algorithms pinned, a header that picks an algorithm the key
+    # can't do is an invalid token (None), not an error. One pinned algorithm still raises.
+    es = next(s["token"] for s in sign if s["alg"] == "ES256")
+    ed = next(s["token"] for s in sign if s["alg"] == "EdDSA")
+    for alg, kname, tok, algs in [
+        ("ES256", "rsa", es, ["RS256", "ES256"]),
+        ("RS256", "p256", rs, ["RS256", "ES256"]),
+        ("ES256", "p384", es, ["ES256", "ES384"]),
+        ("EdDSA", "rsa", ed, ["RS256", "EdDSA"]),
+        ("ES256", "p256", es, ["RS256", "ES256"]),
+    ]:
+        with frozen():
+            r = outcome(
+                lambda tok=tok, kname=kname, algs=algs: tokens.decode_jwt(
+                    tok, keys[kname]["public_spki"], algorithms=tuple(algs)
+                )
+            )
+        verify.append(
+            {"alg": alg, "key": kname, "key_form": "public_spki", "token": tok, "algorithms": algs, "now": NOW, **r}
+        )
+    return verify
+
+
 def jwt_asym(previous: dict[str, Any]) -> dict[str, Any]:
     """Verify-only vectors: public keys + tokens signed by keys that no longer exist.
 
     No private key is stored in the repository. The signed set is reused while it
     still verifies, so regenerating doesn't churn the file. Signing (and private
     key formats) is covered by each test suite with fresh keys at run time and by
-    the cross-language interop CI job.
+    the cross-language interop check (scripts/interop.py).
     """
     prev = previous.get("jwt_asym", {})
     base = {k: prev[k] for k in ("keys", "sign", "extra")} if _set_still_valid(prev) else _signed_set()
@@ -1186,18 +1369,185 @@ def jwt_asym(previous: dict[str, Any]) -> dict[str, Any]:
                 **outcome(lambda: tokens.decode_jwt(rs, keys["rsa"]["public_spki"], algorithms=("PS256",))),
             }
         )
+    verify.extend(_mismatch_cases(keys, sign))
+    ed = next(s["token"] for s in sign if s["alg"] == "EdDSA")
     jwks = {"keys": [_jwk(keys[k]["public_spki"], k) for k in KEY_NAMES]}
-    jwks_cases = []
+    jwks_cases: list[dict[str, Any]] = []
     for t, algs in [
         *((s["token"], [s["alg"]]) for s in sign),
         (extra["no_kid"], ["EdDSA"]),
         (extra["wrong_kid"], ["EdDSA"]),
         (extra["unknown_kid"], ["EdDSA"]),
+        (extra["no_kid"], ["RS256", "EdDSA"]),
+        (rs, ["PS256"]),
     ]:
         with frozen():
             r = outcome(lambda t=t, algs=algs: tokens.decode_jwt_jwks(t, jwks, algorithms=tuple(algs)))
         jwks_cases.append({"token": t, "algorithms": algs, "now": NOW, **r})
-    return {"keys": keys, "sign": sign, "extra": extra, "verify": verify, "jwks": jwks, "jwks_decode": jwks_cases}
+    # v3 (S8): JWK use / alg / key_ops (RFC 7517 §4.2-4.4) decide whether a key may verify.
+    rsa_jwk = _jwk(keys["rsa"]["public_spki"], "rsa")
+    ed_jwk = _jwk(keys["ed25519"]["public_spki"], "ed25519")
+    for t, algs, jwk_extra in [
+        (rs, ["RS256"], {"use": "sig", "alg": "RS256", "key_ops": ["verify"]}),
+        (rs, ["RS256"], {"use": "enc"}),
+        (rs, ["RS256"], {"use": None}),
+        (rs, ["RS256"], {"alg": "PS256"}),
+        (rs, ["RS256"], {"alg": "RS512"}),
+        (rs, ["RS256"], {"key_ops": ["encrypt"]}),
+        (rs, ["RS256"], {"key_ops": "verify"}),
+        (rs, ["RS256"], {"key_ops": []}),
+        (rs, ["RS256"], {"key_ops": ["sign", "verify"]}),
+        (rs, ["RS256"], {"key_ops": None}),
+        (ed, ["EdDSA"], {"alg": "EdDSA"}),
+        # RFC 9864's fully-specified name, as Web Crypto exports Ed25519 JWKs.
+        (ed, ["EdDSA"], {"alg": "Ed25519"}),
+        (ed, ["EdDSA"], {"alg": "Ed448"}),
+    ]:
+        base_jwk = ed_jwk if t == ed else rsa_jwk
+        doc = {"keys": [{**base_jwk, **jwk_extra}]}
+        with frozen():
+            r = outcome(lambda t=t, algs=algs, doc=doc: tokens.decode_jwt_jwks(t, doc, algorithms=tuple(algs)))
+        jwks_cases.append({"token": t, "algorithms": algs, "now": NOW, "jwks": doc, **r})
+    # A skipped key doesn't hide a usable one after it.
+    doc = {"keys": [{**rsa_jwk, "use": "enc"}, rsa_jwk]}
+    with frozen():
+        r = outcome(lambda: tokens.decode_jwt_jwks(rs, doc, algorithms=("RS256",)))
+    jwks_cases.append({"token": rs, "algorithms": ["RS256"], "now": NOW, "jwks": doc, **r})
+    small = _small_rsa(prev.get("small_rsa"))
+    small_cases = []
+    for algs in (["RS256"], ["RS256", "PS256"], ["RS256", "ES256"]):
+        with frozen():
+            r = outcome(
+                lambda algs=algs: tokens.decode_jwt(small["token"], small["public_spki"], algorithms=tuple(algs))
+            )
+        small_cases.append({"via": "decode_jwt", "algorithms": algs, "now": NOW, **r})
+    with frozen():
+        r = outcome(lambda: tokens.decode_jwt_jwks(small["token"], {"keys": [small["jwk"]]}, algorithms=("RS256",)))
+    small_cases.append({"via": "decode_jwt_jwks", "algorithms": ["RS256"], "now": NOW, **r})
+    return {
+        "keys": keys,
+        "sign": sign,
+        "extra": extra,
+        "verify": verify,
+        "jwks": jwks,
+        "jwks_decode": jwks_cases,
+        "small_rsa": {**small, "cases": small_cases},
+    }
+
+
+def _small_rsa(prev: Any) -> dict[str, Any]:
+    """A 1024-bit RSA public key and an RS256 token it signed (v3: such keys don't verify).
+
+    encode_jwt refuses keys under 2048 bits, so the token is signed directly; the
+    private key exists only in memory. Reused across runs while present.
+    """
+    if isinstance(prev, dict) and all(k in prev for k in ("public_spki", "jwk", "token")):
+        return {k: prev[k] for k in ("public_spki", "jwk", "token")}
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    priv = rsa.generate_private_key(65537, 1024)  # noqa: S505  (deliberately too small: a must-reject vector)
+    pem = (
+        priv.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode()
+    )
+    signing_input = f"{_hh({'alg': 'RS256', 'typ': 'JWT'})}.{_bb({'sub': '42', 'exp': NOW + 900})}"
+    sig = priv.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
+    del priv
+    from generateapikey._jwt_asym import _b64u
+
+    nums = serialization.load_pem_public_key(pem.encode()).public_numbers()  # type: ignore[union-attr]
+    return {
+        "public_spki": pem,
+        "jwk": {"kty": "RSA", "kid": "small", "n": _b64u(nums.n), "e": _b64u(nums.e)},
+        "token": f"{signing_input}.{tokens._b64e(sig)}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# ML-DSA JWTs (FIPS 204, RFC 9964) - verify-only, like jwt_asym
+# ---------------------------------------------------------------------------
+
+MLDSA_ALGS = ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87")
+
+
+def _mldsa_signed_set() -> dict[str, Any]:
+    """One throw-away key and token per parameter set; only public material is kept."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+
+    keys, sign = {}, []
+    with frozen():
+        for alg in MLDSA_ALGS:
+            priv = getattr(mldsa, f"MLDSA{alg[-2:]}PrivateKey").generate()
+            pub = priv.public_key()
+            keys[alg] = {
+                "public_spki": pub.public_bytes(
+                    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+                ).decode(),
+                "jwk": {
+                    "kty": "AKP",
+                    "kid": alg,
+                    "alg": alg,
+                    "pub": base64.urlsafe_b64encode(pub.public_bytes_raw()).decode().rstrip("="),
+                },
+            }
+            token = tokens.encode_jwt(ASYM_CLAIMS, _private_pem(priv), algorithm=alg, headers={"kid": alg})
+            sign.append({"alg": alg, "key": alg, "claims": ASYM_CLAIMS, "now": NOW, "token": token})
+            del priv  # never serialised
+    return {"keys": keys, "sign": sign}
+
+
+def _mldsa_set_still_valid(prev: dict[str, Any]) -> bool:
+    try:
+        with frozen():
+            return set(prev["keys"]) == set(MLDSA_ALGS) and all(
+                tokens.decode_jwt(s["token"], prev["keys"][s["key"]]["public_spki"], algorithms=(s["alg"],))
+                == {**ASYM_CLAIMS, "iat": NOW, "exp": NOW + 900}
+                for s in prev["sign"]
+            )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def jwt_mldsa(previous: dict[str, Any]) -> dict[str, Any]:
+    """Post-quantum JWT vectors. Reused while they still verify, so the file doesn't churn."""
+    prev = previous.get("jwt_mldsa", {})
+    base = {k: prev[k] for k in ("keys", "sign")} if _mldsa_set_still_valid(prev) else _mldsa_signed_set()
+    keys, sign = base["keys"], base["sign"]
+    verify = []
+    for s in sign:
+        alg, tok = s["alg"], s["token"]
+        h, b, sig = tok.split(".")
+        raw = tokens._b64d(sig)
+        flipped = tokens._b64e(bytes([raw[0] ^ 1]) + raw[1:])
+        truncated = tokens._b64e(raw[:-1])
+        other = next(a for a in MLDSA_ALGS if a != alg)
+        cases: list[tuple[str, str, list[str], float]] = [
+            (alg, tok, [alg], NOW),
+            (alg, f"{h}.{b}.{flipped}", [alg], NOW),
+            (alg, f"{h}.{b}.{truncated}", [alg], NOW),
+            (alg, f"{h}.{b}x.{sig}", [alg], NOW),
+            (alg, tok, [other], NOW),  # pinned to another parameter set
+            (other, tok, [alg], NOW),  # key of another parameter set: error
+            (alg, tok, [alg], NOW + 900),  # expired
+        ]
+        for key, t, algs, now in cases:
+            with frozen(now=now):
+                r = outcome(
+                    lambda key=key, t=t, algs=algs: tokens.decode_jwt(
+                        t, keys[key]["public_spki"], algorithms=tuple(algs)
+                    )
+                )
+            verify.append({"alg": alg, "key": key, "token": t, "algorithms": algs, "now": now, **r})
+    jwks = {"keys": [keys[a]["jwk"] for a in MLDSA_ALGS]}
+    jwks_cases = []
+    for s in sign:
+        with frozen():
+            r = outcome(lambda s=s: tokens.decode_jwt_jwks(s["token"], jwks, algorithms=(s["alg"],)))
+        jwks_cases.append({"token": s["token"], "algorithms": [s["alg"]], "now": NOW, **r})
+    return {"keys": keys, "sign": sign, "verify": verify, "jwks": jwks, "jwks_decode": jwks_cases}
 
 
 def secretbox() -> dict[str, Any]:
@@ -1489,6 +1839,7 @@ def build(previous: dict[str, Any]) -> dict[str, Any]:
         "signed_tokens": signed_tokens(),
         "jwt_hs": jwt_hs(),
         "jwt_asym": jwt_asym(previous),
+        "jwt_mldsa": jwt_mldsa(previous),
         "secretbox": secretbox(),
         "auth": auth_core(),
     }

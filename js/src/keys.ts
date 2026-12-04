@@ -2,7 +2,7 @@
 
 import { type Alphabet, type Case, type CharsetName, alphabet } from "./charsets.js";
 import { b64url, b64urlDecode, be32, be64, bytesEqual, concat, cpLength, cpSlice, crc32, safeEquals, toHex, utf8 } from "./internal/bytes.js";
-import { digest, hmac, hmacKey, onClearKeyCache, pbkdf2, randomBytes } from "./internal/webcrypto.js";
+import { type MacKey, digest, hmac, hmacKey, onClearKeyCache, pbkdf2, randomBytes } from "./internal/webcrypto.js";
 
 // ---------------------------------------------------------------------------
 // ApiKey value object
@@ -83,6 +83,24 @@ export function isExpired(key: unknown): boolean {
 // Unbiased sampling (spec §2.2)
 // ---------------------------------------------------------------------------
 
+/**
+ * Byte -> char code table for ASCII alphabets of <= 256 chars (-1 = rejected
+ * byte), built once per alphabet. Keyed by the frozen, cached Alphabet objects
+ * (at most 256, see charsets.ts), so memory stays bounded.
+ */
+const TABLES = new WeakMap<Alphabet, Int16Array>();
+function tableFor(a: Alphabet): Int16Array {
+  let t = TABLES.get(a);
+  if (!t) {
+    const n = a.points.length;
+    const limit = 256 - (256 % n);
+    t = new Int16Array(256).fill(-1);
+    for (let b = 0; b < limit; b++) t[b] = a.chars.charCodeAt(b % n);
+    TABLES.set(a, t);
+  }
+  return t;
+}
+
 /** Rejection sampler that consumes chunks exactly like Python's ``utils._sample``. */
 class Sampler {
   private readonly out: string[] = [];
@@ -96,12 +114,9 @@ class Sampler {
   ) {
     const n = a.points.length;
     if (a.ascii && n <= 256) {
-      const limit = 256 - (256 % n);
-      const t = new Int16Array(256).fill(-1);
-      for (let b = 0; b < limit; b++) t[b] = a.chars.charCodeAt(b % n);
-      this.table = t;
+      this.table = tableFor(a);
       this.w = 1;
-      this.limit = limit;
+      this.limit = 256 - (256 % n);
     } else {
       this.table = null;
       this.w = Math.ceil(n.toString(2).length / 8);
@@ -160,7 +175,28 @@ export function randomKey(length: number, chars: string): string {
   return sampleRandom(length, alphabet(chars));
 }
 
+const latin1 = new TextDecoder("latin1");
+
 function sampleRandom(length: number, a: Alphabet): string {
+  if (a.ascii && a.points.length <= 256) {
+    // Same byte consumption as Sampler / Python's _sample: length*1.5+8 bytes per round.
+    const t = tableFor(a);
+    const out = new Uint8Array(length);
+    const req = length + (length >> 1) + 8;
+    let k = 0;
+    while (k < length) {
+      const chunk = randomBytes(req);
+      for (let i = 0; i < chunk.length && k < length; i++) {
+        const c = t[chunk[i]!]!;
+        if (c >= 0) out[k++] = c;
+      }
+      chunk.fill(0);
+    }
+    // ASCII codes only, so latin1 decoding is the identity.
+    const s = length <= 1024 ? String.fromCharCode.apply(null, out as unknown as number[]) : latin1.decode(out);
+    out.fill(0);
+    return s;
+  }
   const s = new Sampler(length, a);
   while (!s.isDone) s.feed(randomBytes(s.need()));
   return s.result();
@@ -170,7 +206,7 @@ function sampleRandom(length: number, a: Alphabet): string {
 class HmacStream {
   private counter = 0;
   constructor(
-    private readonly key: CryptoKey,
+    private readonly key: MacKey,
     private readonly message: Uint8Array,
   ) {}
 
@@ -201,7 +237,7 @@ export async function derivedKey(secret: string, seed: string, include: string |
 // ---------------------------------------------------------------------------
 
 const subkeyCache = new Map<string, Promise<Uint8Array>>();
-const subkeyKeyCache = new Map<string, Promise<CryptoKey>>();
+const subkeyKeyCache = new Map<string, Promise<MacKey>>();
 
 onClearKeyCache(() => {
   subkeyCache.clear();
@@ -209,7 +245,7 @@ onClearKeyCache(() => {
 });
 
 /** @internal Imported HMAC-SHA256 key for ``subkey(secret, label)``, cached (server secrets only). */
-export function subkeyKey(secret: string, label: string): Promise<CryptoKey> {
+export function subkeyKey(secret: string, label: string): Promise<MacKey> {
   const id = label + "\u0000" + secret;
   let p = subkeyKeyCache.get(id);
   if (!p) {
@@ -482,17 +518,45 @@ export async function hashCode(code: string, pepper?: string | null, iterations:
   return `${KDF_PREFIX}$${iterations}$${b64url(salt)}$${b64url(dk)}`;
 }
 
+/**
+ * Stored iteration counts are plain ASCII decimal: no sign, leading zero,
+ * whitespace, ``_`` or exponent (spec §5). Python uses the same rule.
+ */
+const ITERATIONS_RE = /^[1-9][0-9]{3,7}$/;
+
+/** Strictly parse a stored iteration count; null if malformed or outside 1,000-10,000,000. */
+function parseIterations(field: string): number | null {
+  if (!ITERATIONS_RE.test(field)) return null;
+  const n = Number(field);
+  return n >= 1_000 && n <= 10_000_000 ? n : null;
+}
+
 /** Check ``code`` against a value from {@link hashCode}. Never throws on bad input. */
 export async function verifyCode(code: unknown, hashed: unknown, pepper?: string | null): Promise<boolean> {
   checkPepper(pepper);
   if (typeof code !== "string" || typeof hashed !== "string") return false;
   const parts = hashed.split("$");
   if (parts.length !== 4 || parts[0] !== KDF_PREFIX) return false;
-  if (!/^\s*[+-]?\d+(_\d+)*\s*$/.test(parts[1]!)) return false;
-  const iterations = Number(parts[1]!.replace(/_/g, ""));
+  const iterations = parseIterations(parts[1]!);
+  if (iterations === null) return false;
   const salt = b64urlDecode(parts[2]!);
   const expected = b64urlDecode(parts[3]!);
   if (!salt || !expected) return false;
-  if (!(iterations >= 1_000 && iterations <= 10_000_000)) return false;
   return bytesEqual(await kdf(code, salt, iterations, pepper), expected);
+}
+
+/**
+ * True if ``hashed`` (from {@link hashCode}) should be re-hashed with ``iterations``.
+ * Call it right after a successful {@link verifyCode}, while you still have the
+ * plaintext code, and store ``await hashCode(code, pepper)`` if it returns true.
+ * Old hashes keep verifying meanwhile: the count is stored in each hash.
+ * True when the stored count differs from ``iterations`` (higher or lower) or
+ * when ``hashed`` is not a well-formed ``pbkdf2-sha256`` hash. Never throws.
+ */
+export function codeNeedsRehash(hashed: unknown, iterations: number = KDF_ITERATIONS): boolean {
+  if (typeof hashed !== "string") return true;
+  const parts = hashed.split("$");
+  if (parts.length !== 4 || parts[0] !== KDF_PREFIX) return true;
+  const stored = parseIterations(parts[1]!);
+  return stored === null || stored !== iterations;
 }

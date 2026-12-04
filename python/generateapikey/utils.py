@@ -7,6 +7,7 @@ import functools
 import hashlib
 import hmac
 import math
+import re
 import secrets
 import string
 import zlib
@@ -163,7 +164,7 @@ def derived_key(  # noqa: PLR0917 - internal helper
         nonlocal counter
         buf = bytearray()
         while len(buf) < n:
-            buf += hmac.new(key, message + counter.to_bytes(8, "big"), hashlib.sha256).digest()
+            buf += hmac.digest(key, message + counter.to_bytes(8, "big"), "sha256")
             counter += 1
         return bytes(buf)
 
@@ -220,13 +221,21 @@ def safe_equals(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8", "surrogatepass"), b.encode("utf-8", "surrogatepass"))
 
 
+@functools.lru_cache(maxsize=32)
 def subkey(secret: str, label: str) -> bytes:
     """Derive an independent HMAC key per purpose from one server secret.
 
     Domain separation: a secret reused for tokens, hashing and derivation can
     never produce a value valid in another context.
+
+    Results are cached in a bounded LRU (32 ``(secret, label)`` entries):
+    server secrets and peppers are long-lived, and the cache saves one HMAC on
+    every hash, verify, token and derived key. Only the server chooses the
+    cache keys, so callers cannot flood it or time lookups. A rotated-out
+    secret stays in the cache until it is evicted; call ``subkey.cache_clear()``
+    after rotating if you want it dropped at once.
     """
-    return hmac.new(secret.encode(), b"generateapikey.v1." + label.encode(), hashlib.sha256).digest()
+    return hmac.digest(secret.encode(), b"generateapikey.v1." + label.encode(), "sha256")
 
 
 def _check_pepper(pepper: Optional[str]) -> None:
@@ -257,7 +266,7 @@ def hash_api_key(key: str, pepper: Optional[str] = None) -> str:
     _check_pepper(pepper)
     data = str(key).encode("utf-8", "surrogatepass")
     if pepper is not None:
-        return _HMAC_PREFIX + hmac.new(subkey(pepper, "hash"), data, hashlib.sha256).hexdigest()
+        return _HMAC_PREFIX + hmac.digest(subkey(pepper, "hash"), data, "sha256").hex()
     return _HASH_PREFIX + hashlib.sha256(data).hexdigest()
 
 
@@ -279,6 +288,21 @@ def verify_api_key(key: str, hashed: str, pepper: Optional[str] = None) -> bool:
 
 _KDF_PREFIX = "pbkdf2-sha256"
 KDF_ITERATIONS = 100_000
+_KDF_MIN_ITERATIONS = 1_000
+_KDF_MAX_ITERATIONS = 10_000_000
+# Stored iteration counts are plain ASCII decimal with no sign, no leading zero,
+# no whitespace and no "_" (int() would accept " +1_0000_0 "); JS uses the same rule.
+_ITERATIONS_RE = re.compile(r"[1-9][0-9]{3,7}")
+
+
+def _parse_iterations(field: str) -> Optional[int]:
+    """Strictly parse a stored iteration count; ``None`` if malformed or out of range."""
+    if not _ITERATIONS_RE.fullmatch(field):
+        return None
+    iterations = int(field)
+    if not _KDF_MIN_ITERATIONS <= iterations <= _KDF_MAX_ITERATIONS:  # refuse absurd stored values
+        return None
+    return iterations
 
 
 def _b64e(b: bytes) -> str:
@@ -292,7 +316,7 @@ def _b64d(s: str) -> bytes:
 def _kdf(code: str, salt: bytes, iterations: int, pepper: Optional[str]) -> bytes:
     data = code.encode("utf-8", "surrogatepass")
     if pepper is not None:
-        data = hmac.new(subkey(pepper, "code"), data, hashlib.sha256).digest()
+        data = hmac.digest(subkey(pepper, "code"), data, "sha256")
     return hashlib.pbkdf2_hmac("sha256", data, salt, iterations)
 
 
@@ -320,11 +344,30 @@ def verify_code(code: str, hashed: str, pepper: Optional[str] = None) -> bool:
     parts = hashed.split("$")
     if len(parts) != 4 or parts[0] != _KDF_PREFIX:
         return False
+    iterations = _parse_iterations(parts[1])
+    if iterations is None:
+        return False
     try:
-        iterations = int(parts[1])
         salt, expected = _b64d(parts[2]), _b64d(parts[3])
     except ValueError:
         return False
-    if not 1_000 <= iterations <= 10_000_000:  # refuse absurd stored values
-        return False
     return hmac.compare_digest(_kdf(code, salt, iterations, pepper), expected)
+
+
+def code_needs_rehash(hashed: str, iterations: int = KDF_ITERATIONS) -> bool:
+    """True if ``hashed`` (from :func:`hash_code`) should be re-hashed with ``iterations``.
+
+    Call it right after a successful :func:`verify_code`, while you still have
+    the plaintext code, and store ``hash_code(code, pepper)`` if it returns
+    True. Old hashes keep verifying meanwhile: the count is stored in each hash.
+    Returns True when the stored count differs from ``iterations`` (higher or
+    lower) or when ``hashed`` is not a well-formed ``pbkdf2-sha256`` hash.
+    Never raises on bad input.
+    """
+    if not isinstance(hashed, str):
+        return True
+    parts = hashed.split("$")
+    if len(parts) != 4 or parts[0] != _KDF_PREFIX:
+        return True
+    stored = _parse_iterations(parts[1])
+    return stored is None or stored != iterations

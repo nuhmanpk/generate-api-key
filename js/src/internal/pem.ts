@@ -8,7 +8,8 @@
 import { concat } from "./bytes.js";
 import { buf, subtle } from "./webcrypto.js";
 
-export type KeyKind = "rsa" | "ec" | "ed25519";
+export type MlDsaAlg = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
+export type KeyKind = "rsa" | "ec" | "ed25519" | MlDsaAlg;
 export type Curve = "P-256" | "P-384" | "P-521";
 
 export interface ParsedKey {
@@ -23,6 +24,10 @@ const OID = {
   rsa: [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
   ec: [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01],
   ed25519: [0x2b, 0x65, 0x70],
+  // 2.16.840.1.101.3.4.3.17-19 (FIPS 204)
+  "ML-DSA-44": [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11],
+  "ML-DSA-65": [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12],
+  "ML-DSA-87": [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13],
   "P-256": [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
   "P-384": [0x2b, 0x81, 0x04, 0x00, 0x22],
   "P-521": [0x2b, 0x81, 0x04, 0x00, 0x23],
@@ -93,7 +98,8 @@ function algorithm(d: Uint8Array, alg: Tlv): { kind: KeyKind; curve?: Curve } {
   if (eq(d, o, OID.rsa)) return { kind: "rsa" };
   if (eq(d, o, OID.ed25519)) return { kind: "ed25519" };
   if (eq(d, o, OID.ec)) return { kind: "ec", curve: curveOf(d, params) };
-  throw new RangeError("unsupported key type (use RSA, EC or Ed25519).");
+  for (const m of ML_DSA) if (eq(d, o, OID[m])) return { kind: m };
+  throw new RangeError("unsupported key type (use RSA, EC, Ed25519 or ML-DSA).");
 }
 
 // --- PEM --------------------------------------------------------------------
@@ -145,7 +151,10 @@ export function parsePem(pem: string): ParsedKey {
 
 // --- import -----------------------------------------------------------------
 
-export type AsymAlg = "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "ES512" | "EdDSA";
+export type AsymAlg = "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "ES512" | "EdDSA" | MlDsaAlg;
+
+export const ML_DSA: readonly MlDsaAlg[] = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"];
+export const isMlDsa = (a: string): a is MlDsaAlg => (ML_DSA as readonly string[]).includes(a);
 
 const HASHES = { "256": "SHA-256", "384": "SHA-384", "512": "SHA-512" } as const;
 const ES_CURVES: Record<string, Curve> = { ES256: "P-256", ES384: "P-384", ES512: "P-521" };
@@ -153,6 +162,7 @@ export const ES_SIZES: Record<string, number> = { ES256: 32, ES384: 48, ES512: 6
 
 export function importParams(alg: AsymAlg): RsaHashedImportParams | EcKeyImportParams | Algorithm {
   if (alg === "EdDSA") return { name: "Ed25519" };
+  if (isMlDsa(alg)) return { name: alg };
   const hash = HASHES[alg.slice(2) as keyof typeof HASHES];
   if (alg.startsWith("RS")) return { name: "RSASSA-PKCS1-v1_5", hash };
   if (alg.startsWith("PS")) return { name: "RSA-PSS", hash };
@@ -161,6 +171,8 @@ export function importParams(alg: AsymAlg): RsaHashedImportParams | EcKeyImportP
 
 export function signParams(alg: AsymAlg): Algorithm | RsaPssParams | EcdsaParams {
   if (alg === "EdDSA") return { name: "Ed25519" };
+  // No context: RFC 9964 signs with the empty context string.
+  if (isMlDsa(alg)) return { name: alg };
   const bits = alg.slice(2) as keyof typeof HASHES;
   const hash = HASHES[bits];
   if (alg.startsWith("RS")) return { name: "RSASSA-PKCS1-v1_5" };
@@ -168,15 +180,24 @@ export function signParams(alg: AsymAlg): Algorithm | RsaPssParams | EcdsaParams
   return { name: "ECDSA", hash };
 }
 
+/**
+ * The key's type or curve doesn't fit the algorithm (a RangeError, like Python's ValueError).
+ * ``decodeJwt`` with several algorithms turns only this one into ``null``: the token's header
+ * picked the algorithm. Unparsable or too-small keys stay errors (Python's ``fits``).
+ */
+export class KeyMismatchError extends RangeError {}
+
 function checkKind(alg: AsymAlg, k: { kind: KeyKind; curve?: Curve | undefined }): void {
   if (alg === "EdDSA") {
-    if (k.kind !== "ed25519") throw new RangeError("EdDSA requires an Ed25519 key.");
+    if (k.kind !== "ed25519") throw new KeyMismatchError("EdDSA requires an Ed25519 key.");
+  } else if (isMlDsa(alg)) {
+    if (k.kind !== alg) throw new KeyMismatchError(`${alg} requires an ${alg} key.`);
   } else if (alg.startsWith("RS") || alg.startsWith("PS")) {
-    if (k.kind !== "rsa") throw new RangeError(`${alg} requires an RSA key.`);
+    if (k.kind !== "rsa") throw new KeyMismatchError(`${alg} requires an RSA key.`);
   } else {
-    if (k.kind !== "ec") throw new RangeError(`${alg} requires an EC key.`);
+    if (k.kind !== "ec") throw new KeyMismatchError(`${alg} requires an EC key.`);
     const want = ES_CURVES[alg]!;
-    if (k.curve !== want) throw new RangeError(`${alg} requires a ${{ "P-256": "secp256r1", "P-384": "secp384r1", "P-521": "secp521r1" }[want]} key.`);
+    if (k.curve !== want) throw new KeyMismatchError(`${alg} requires a ${{ "P-256": "secp256r1", "P-384": "secp384r1", "P-521": "secp521r1" }[want]} key.`);
   }
 }
 
@@ -197,7 +218,7 @@ function cached(id: string, make: () => Promise<CryptoKey>): Promise<CryptoKey> 
   return p;
 }
 
-/** Key material accepted for RS/PS/ES/EdDSA: PEM string, JWK object or a Web Crypto ``CryptoKey``. */
+/** Key material accepted for RS/PS/ES/EdDSA/ML-DSA: PEM string, JWK object or a Web Crypto ``CryptoKey``. */
 export type AsymKey = string | JsonWebKey | CryptoKey;
 
 const isCryptoKey = (k: unknown): k is CryptoKey => typeof CryptoKey !== "undefined" && k instanceof CryptoKey;
@@ -206,7 +227,17 @@ function jwkKind(j: JsonWebKey): { kind: KeyKind; curve?: Curve } {
   if (j.kty === "RSA") return { kind: "rsa" };
   if (j.kty === "EC" && (j.crv === "P-256" || j.crv === "P-384" || j.crv === "P-521")) return { kind: "ec", curve: j.crv };
   if (j.kty === "OKP" && j.crv === "Ed25519") return { kind: "ed25519" };
+  if (j.kty === "AKP" && typeof j.alg === "string" && isMlDsa(j.alg)) return { kind: j.alg };
   throw new RangeError(`unsupported JWK: kty=${JSON.stringify(j.kty)}`);
+}
+
+/** ML-DSA JWK (RFC 9964): ``pub`` and, for a private key, ``priv`` (the 32-byte seed). */
+type AkpJwk = JsonWebKey & { pub?: string; priv?: string };
+
+/** Strip private members (RSA/EC/OKP ``d``..., AKP ``priv``). ML-DSA keeps ``alg``: Web Crypto checks it. */
+function publicJwk(alg: AsymAlg, key: JsonWebKey): JsonWebKey {
+  const { d: _d, p: _p, q: _q, dp: _dp, dq: _dq, qi: _qi, oth: _oth, priv: _priv, key_ops: _ops, alg: jwkAlg, use: _use, ext: _ext, ...pub } = key as AkpJwk;
+  return isMlDsa(alg) ? { ...pub, alg: jwkAlg } : pub;
 }
 
 /** Private signing key for ``alg``; validates type, curve and (RSA) size >= 2048 bits. */
@@ -220,22 +251,34 @@ export async function signingKey(alg: AsymAlg, key: AsymKey): Promise<CryptoKey>
     k = await cached(`s:${alg}:${key}`, () => subtle().importKey("pkcs8", buf(p.der), importParams(alg), false, ["sign"]).catch((e) => Promise.reject(unsupported(alg, e))));
   } else {
     checkKind(alg, jwkKind(key));
-    if (!key.d) throw new RangeError("signing needs a private key.");
-    const { alg: _alg, key_ops: _ops, use: _use, ...material } = key;
+    if (!(key.d ?? (key as AkpJwk).priv)) throw new RangeError("signing needs a private key.");
+    const { alg: jwkAlg, key_ops: _ops, use: _use, ...rest } = key;
+    const material = isMlDsa(alg) ? { ...rest, alg: jwkAlg } : rest;
     k = await subtle().importKey("jwk", material, importParams(alg), false, ["sign"]).catch((e) => Promise.reject(unsupported(alg, e)));
   }
+  return checkRsaSize(k);
+}
+
+/** RFC 7518 §3.3: RSA keys MUST be >= 2048 bits, for signing and for verifying. */
+function checkRsaSize(k: CryptoKey): CryptoKey {
   const algo = k.algorithm as RsaHashedKeyAlgorithm;
   if (algo.modulusLength !== undefined && algo.modulusLength < 2048) throw new RangeError("RSA keys must be at least 2048 bits.");
   return k;
 }
 
-/** Public verification key for ``alg``. A private PEM is accepted (its public half is used), like Python. */
+/**
+ * Public verification key for ``alg``. A private PEM is accepted (its public half
+ * is used), like Python. RSA keys under 2048 bits throw RangeError.
+ */
 export async function verifyingKey(alg: AsymAlg, key: AsymKey): Promise<CryptoKey> {
+  return checkRsaSize(await importVerifyingKey(alg, key));
+}
+
+async function importVerifyingKey(alg: AsymAlg, key: AsymKey): Promise<CryptoKey> {
   if (isCryptoKey(key)) return key;
   if (typeof key !== "string") {
     checkKind(alg, jwkKind(key));
-    const { d: _d, p: _p, q: _q, dp: _dp, dq: _dq, qi: _qi, oth: _oth, key_ops: _ops, alg: _alg, use: _use, ...pub } = key;
-    return subtle().importKey("jwk", pub, importParams(alg), false, ["verify"]).catch((e) => Promise.reject(unsupported(alg, e)));
+    return subtle().importKey("jwk", publicJwk(alg, key), importParams(alg), false, ["verify"]).catch((e) => Promise.reject(unsupported(alg, e)));
   }
   const p = parsePem(key);
   checkKind(alg, p);
@@ -244,8 +287,7 @@ export async function verifyingKey(alg: AsymAlg, key: AsymKey): Promise<CryptoKe
       if (!p.private) return await subtle().importKey("spki", buf(p.der), importParams(alg), false, ["verify"]);
       const priv = await subtle().importKey("pkcs8", buf(p.der), importParams(alg), true, ["sign"]);
       const jwk = await subtle().exportKey("jwk", priv);
-      const { d: _d, p: _p, q: _q, dp: _dp, dq: _dq, qi: _qi, key_ops: _ops, alg: _alg, ...pub } = jwk;
-      return await subtle().importKey("jwk", pub, importParams(alg), false, ["verify"]);
+      return await subtle().importKey("jwk", publicJwk(alg, jwk), importParams(alg), false, ["verify"]);
     } catch (e) {
       throw unsupported(alg, e);
     }

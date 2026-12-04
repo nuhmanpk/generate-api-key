@@ -1,6 +1,6 @@
 /**
  * generateapikey — secure API keys and MFA on Web Crypto, zero dependencies.
- * Wire-compatible with the Python package (spec v1): keys, hashes, codes,
+ * Wire-compatible with the Python package (spec v3): keys, hashes, codes,
  * tokens and ciphertexts made in one language verify in the other.
  *
  * @example
@@ -13,9 +13,9 @@
  */
 
 /** Package version. */
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 /** Wire-format spec version implemented (spec/SPEC.md). */
-export const SPEC_VERSION = 1;
+export const SPEC_VERSION = 3;
 
 export { CHARSETS, buildCharset, entropyBits, type Case, type CharsetName } from "./charsets.js";
 export {
@@ -24,6 +24,7 @@ export {
   KDF_ITERATIONS,
   RECOMMENDED_ENTROPY,
   addDashes,
+  codeNeedsRehash,
   computeChecksum,
   deriveApiKey,
   generateApiKey,
@@ -43,9 +44,12 @@ export {
 } from "./keys.js";
 export {
   AttemptLimiter,
+  MAX_HOTP_LOOK_AHEAD,
+  MAX_TOTP_WINDOW,
   REDIS_LIMITER_SCRIPT,
   RECOVERY_ALPHABET,
   RedisAttemptLimiter,
+  findSteamStep,
   findTotpStep,
   generateOtp,
   generateRecoveryCodes,
@@ -71,6 +75,7 @@ export {
   type OtpSecret,
   type RedisLike,
   type TotpOptions,
+  type VerifySteamOptions,
   type VerifyTotpOptions,
 } from "./mfa.js";
 export {

@@ -3,8 +3,43 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
+/**
+ * UTF-8 encode. Strings of up to 64 UTF-16 units are encoded in JS (the native
+ * TextEncoder call costs more than that); the loop always runs over the whole
+ * string and falls back to TextEncoder only at the end if any unit was
+ * non-ASCII, so timing reveals at most that one bit.
+ */
 export function utf8(s: string): Uint8Array {
-  return encoder.encode(s);
+  const n = s.length;
+  if (n > 64) return encoder.encode(s);
+  const out = new Uint8Array(n);
+  let hi = 0;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    hi |= c;
+    out[i] = c;
+  }
+  return hi < 0x80 ? out : encoder.encode(s);
+}
+
+/**
+ * Decode ASCII byte codes to a string. ``latin1`` (windows-1252) is the identity
+ * on ASCII; where a runtime lacks it, fall back to chunked ``fromCharCode``.
+ */
+const latin1: TextDecoder | null = (() => {
+  try {
+    return new TextDecoder("latin1");
+  } catch {
+    return null;
+  }
+})();
+
+/** @internal ASCII codes (all < 0x80) to a string. */
+export function asciiString(codes: Uint8Array): string {
+  if (latin1) return latin1.decode(codes);
+  let out = "";
+  for (let i = 0; i < codes.length; i += 4096) out += String.fromCharCode.apply(null, codes.subarray(i, i + 4096) as unknown as number[]);
+  return out;
 }
 
 /** Strict UTF-8 decode; throws on invalid input. */
@@ -50,10 +85,11 @@ export function be64(n: number | bigint): Uint8Array {
   return b;
 }
 
-/** True if every UTF-16 unit is < 0x80 (same as Python's ``str.isascii``). */
+const ASCII_RE = /^[\x00-\x7f]*$/;
+
+/** True if every UTF-16 unit is < 0x80 (same as Python's ``str.isascii``). Not for secrets. */
 export function isAscii(s: string): boolean {
-  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0x7f) return false;
-  return true;
+  return ASCII_RE.test(s);
 }
 
 /** Number of Unicode code points (Python ``len(str)``). */
@@ -85,32 +121,73 @@ const B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_
 const DEC_URL = new Int16Array(128).fill(-1);
 for (let i = 0; i < 64; i++) DEC_URL[B64URL.charCodeAt(i)] = i;
 
-function encode64(b: Uint8Array, alphabet: string, pad: boolean): string {
-  let out = "";
-  let i = 0;
-  for (; i + 2 < b.length; i += 3) {
+const ENC_STD = Uint8Array.from(B64, (c) => c.charCodeAt(0));
+const ENC_URL = Uint8Array.from(B64URL, (c) => c.charCodeAt(0));
+
+function encode64(b: Uint8Array, A: Uint8Array, pad: boolean): string {
+  const full = b.length - (b.length % 3);
+  const rest = b.length - full;
+  const out = new Uint8Array((full / 3) * 4 + (rest ? (pad ? 4 : rest + 1) : 0));
+  let o = 0;
+  for (let i = 0; i < full; i += 3) {
     const n = (b[i]! << 16) | (b[i + 1]! << 8) | b[i + 2]!;
-    out += alphabet[n >> 18]! + alphabet[(n >> 12) & 63]! + alphabet[(n >> 6) & 63]! + alphabet[n & 63]!;
+    out[o] = A[n >> 18]!;
+    out[o + 1] = A[(n >> 12) & 63]!;
+    out[o + 2] = A[(n >> 6) & 63]!;
+    out[o + 3] = A[n & 63]!;
+    o += 4;
   }
-  const rest = b.length - i;
-  if (rest === 1) {
-    const n = b[i]! << 16;
-    out += alphabet[n >> 18]! + alphabet[(n >> 12) & 63]! + (pad ? "==" : "");
-  } else if (rest === 2) {
-    const n = (b[i]! << 16) | (b[i + 1]! << 8);
-    out += alphabet[n >> 18]! + alphabet[(n >> 12) & 63]! + alphabet[(n >> 6) & 63]! + (pad ? "=" : "");
+  if (rest) {
+    const n = (b[full]! << 16) | (rest === 2 ? b[full + 1]! << 8 : 0);
+    out[o++] = A[n >> 18]!;
+    out[o++] = A[(n >> 12) & 63]!;
+    if (rest === 2) out[o++] = A[(n >> 6) & 63]!;
+    if (pad) while (o < out.length) out[o++] = 61; /* = */
   }
-  return out;
+  return asciiString(out);
 }
 
 /** base64url without padding. */
 export function b64url(b: Uint8Array): string {
-  return encode64(b, B64URL, false);
+  return encode64(b, ENC_URL, false);
 }
 
 /** Standard base64 with padding. */
 export function b64std(b: Uint8Array): string {
-  return encode64(b, B64, true);
+  return encode64(b, ENC_STD, true);
+}
+
+/** Decode ``s[0:end]`` (no padding) or null; doesn't exit early on a bad character. */
+function decodeUrl(s: string, end: number): Uint8Array | null {
+  const rem = end % 4;
+  if (rem === 1) return null;
+  const out = new Uint8Array(((end * 3) >> 2) | 0);
+  const D = DEC_URL;
+  let o = 0;
+  let i = 0;
+  let bad = 0;
+  const full = end - rem;
+  for (; i < full; i += 4) {
+    const c0 = s.charCodeAt(i), c1 = s.charCodeAt(i + 1), c2 = s.charCodeAt(i + 2), c3 = s.charCodeAt(i + 3);
+    // Invalid characters map to -1 (sign bit); non-ASCII sets bits above 0x7f.
+    const v0 = D[c0 & 127]!, v1 = D[c1 & 127]!, v2 = D[c2 & 127]!, v3 = D[c3 & 127]!;
+    bad |= v0 | v1 | v2 | v3 | ((c0 | c1 | c2 | c3) & ~127);
+    const n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out[o] = n >> 16;
+    out[o + 1] = n >> 8;
+    out[o + 2] = n;
+    o += 3;
+  }
+  if (rem) {
+    const c0 = s.charCodeAt(i), c1 = s.charCodeAt(i + 1), c2 = rem === 3 ? s.charCodeAt(i + 2) : 65; /* A */
+    const v0 = D[c0 & 127]!, v1 = D[c1 & 127]!, v2 = D[c2 & 127]!;
+    bad |= v0 | v1 | v2 | ((c0 | c1 | c2) & ~127);
+    const n = (v0 << 18) | (v1 << 12) | (v2 << 6);
+    out[o++] = n >> 16;
+    if (rem === 3) out[o++] = n >> 8;
+  }
+  if (bad < 0 || bad & ~127) return null;
+  return out.subarray(0, o);
 }
 
 /**
@@ -124,24 +201,25 @@ export function b64urlDecode(s: string): Uint8Array | null {
   const pads = s.length - end;
   if (pads > 2) return null;
   if (pads && (end + pads) % 4 !== 0) return null;
-  const rem = end % 4;
-  if (rem === 1) return null;
-  const out = new Uint8Array(((end * 3) >> 2) | 0);
-  let o = 0;
-  let acc = 0;
-  let bits = 0;
-  for (let i = 0; i < end; i++) {
-    const c = s.charCodeAt(i);
-    const v = c < 128 ? DEC_URL[c]! : -1;
-    if (v < 0) return null;
-    acc = (acc << 6) | v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out[o++] = (acc >> bits) & 0xff;
-    }
+  return decodeUrl(s, end);
+}
+
+/**
+ * Canonical base64url decode for JWT segments (RFC 7515 §2, spec §10): only
+ * ``A-Za-z0-9-_``, no padding, and the unused low bits of the last character
+ * must be zero, so every byte string has exactly one accepted encoding (no
+ * signature malleability). Returns null otherwise.
+ */
+export function b64urlDecodeStrict(s: string): Uint8Array | null {
+  const out = decodeUrl(s, s.length);
+  if (out === null) return null;
+  const rem = s.length % 4;
+  if (rem) {
+    const last = DEC_URL[s.charCodeAt(s.length - 1) & 127]!;
+    // 2 chars carry 1 byte (4 spare bits); 3 chars carry 2 bytes (2 spare bits).
+    if (last & (rem === 2 ? 0x0f : 0x03)) return null;
   }
-  return out.subarray(0, o);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
