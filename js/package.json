@@ -155,21 +155,21 @@
     "test:runtimes": "node test/smoke.mjs && node test/workers.mjs"
   },
   "devDependencies": {
-    "@arethetypeswrong/cli": "^0.18.5",
+    "@arethetypeswrong/cli": "^0.18.6",
     "@edge-runtime/vm": "^5.0.0",
     "@types/express": "^5.0.6",
-    "@types/koa": "^3.0.3",
-    "@types/node": "^24.0.0",
+    "@types/koa": "^3.0.6",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "express": "^5.3.0",
-    "fastify": "^5.12.8",
-    "hono": "^4.13.18",
-    "koa": "^3.3.0",
-    "miniflare": "^4.20260730.0",
+    "fastify": "^5.12.10",
+    "hono": "^5.0.6",
+    "koa": "^3.3.1",
+    "miniflare": "^5.20261217.1",
     "publint": "^0.3.25",
     "tsup": "^9.0.0",
-    "typescript": "~5.9.3",
-    "vitest": "^5.1.0"
+    "typescript": "~7.1.2",
+    "vitest": "^5.1.2"
   },
   "publishConfig": {
     "access": "public"
